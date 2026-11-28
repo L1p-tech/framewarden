@@ -18,7 +18,6 @@ A simple, precise frame limiter for Linux with a live frame-time graph.
 
 ## Limits
 
-- The layer is 64-bit only so far; 32-bit games are not limited.
 - Built on the developer's system; other distributions need a build in the Steam Runtime SDK (older glibc).
 
 ## Install
@@ -39,6 +38,8 @@ It will also be published to the AUR as `framewarden-git`.
 ```
 cargo build --release
 cargo build --release -p framewarden_layer
+# optional, layer for 32-bit games (Arch: lib32-rust-libs)
+cargo build --release -p framewarden_layer --target i686-unknown-linux-gnu
 cargo test --workspace
 ```
 
