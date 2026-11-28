@@ -1,5 +1,6 @@
 # Maintainer: L1p-tech <275061468+L1p-tech@users.noreply.github.com>
-pkgname=framewarden-git
+pkgbase=framewarden-git
+pkgname=('framewarden-git' 'lib32-framewarden-git')
 _pkgname=framewarden
 pkgver=0.1.0.r4.gff110f3
 pkgrel=1
@@ -7,12 +8,7 @@ pkgdesc="Frame limiter for Linux games: precise Vulkan-layer limiting with a liv
 arch=('x86_64')
 url="https://github.com/L1p-tech/framewarden"
 license=('MIT')
-depends=('gcc-libs' 'glibc' 'vulkan-icd-loader' 'libxkbcommon' 'wayland' 'libglvnd')
-makedepends=('cargo' 'git')
-optdepends=('mangohud: optional in-game overlay'
-            'kscreen: refresh rate and VRR detection on KDE Plasma')
-provides=("$_pkgname")
-conflicts=("$_pkgname")
+makedepends=('cargo' 'git' 'lib32-rust-libs' 'lib32-gcc-libs' 'lib32-glibc')
 source=("git+$url.git")
 sha256sums=('SKIP')
 
@@ -27,7 +23,7 @@ pkgver() {
 prepare() {
   cd "$_pkgname"
   export RUSTUP_TOOLCHAIN=stable
-  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+  cargo fetch --locked
 }
 
 build() {
@@ -35,6 +31,7 @@ build() {
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
   cargo build --frozen --release --workspace
+  cargo build --frozen --release -p framewarden_layer --target i686-unknown-linux-gnu
 }
 
 check() {
@@ -43,15 +40,38 @@ check() {
   cargo test --frozen --release --workspace
 }
 
-package() {
+_manifest() {
+  sed -e "s#@LIBRARY_PATH@#$1#" -e "s#@NAME_SUFFIX@#$2#" layer/framewarden_layer.json.in
+}
+
+package_framewarden-git() {
+  depends=('gcc-libs' 'glibc' 'vulkan-icd-loader' 'libxkbcommon' 'wayland' 'libglvnd')
+  optdepends=('lib32-framewarden-git: limiting for 32-bit games'
+              'mangohud: optional in-game overlay'
+              'kscreen: refresh rate and VRR detection on KDE Plasma')
+  provides=("$_pkgname")
+  conflicts=("$_pkgname")
+
   cd "$_pkgname"
   install -Dm755 target/release/framewarden "$pkgdir/usr/bin/framewarden"
   install -Dm755 target/release/libframewarden_layer.so "$pkgdir/usr/lib/libframewarden_layer.so"
   install -dm755 "$pkgdir/usr/share/vulkan/implicit_layer.d"
-  sed 's#@LIBRARY_PATH@#/usr/lib/libframewarden_layer.so#' layer/framewarden_layer.json.in \
-    > "$pkgdir/usr/share/vulkan/implicit_layer.d/framewarden_layer.json"
+  _manifest /usr/lib/libframewarden_layer.so "" > "$pkgdir/usr/share/vulkan/implicit_layer.d/framewarden_layer.json"
   install -Dm644 assets/framewarden.desktop "$pkgdir/usr/share/applications/framewarden.desktop"
   install -Dm644 assets/framewarden.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/framewarden.svg"
   install -Dm644 assets/framewarden.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/framewarden.png"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
+
+package_lib32-framewarden-git() {
+  pkgdesc="Framewarden's Vulkan layer for 32-bit games"
+  depends=('framewarden-git' 'lib32-gcc-libs' 'lib32-glibc' 'lib32-vulkan-icd-loader')
+  provides=("lib32-$_pkgname")
+  conflicts=("lib32-$_pkgname")
+
+  cd "$_pkgname"
+  install -Dm755 target/i686-unknown-linux-gnu/release/libframewarden_layer.so "$pkgdir/usr/lib32/libframewarden_layer.so"
+  install -dm755 "$pkgdir/usr/share/vulkan/implicit_layer.d"
+  _manifest /usr/lib32/libframewarden_layer.so "_x86" > "$pkgdir/usr/share/vulkan/implicit_layer.d/framewarden_layer_x86.json"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }
