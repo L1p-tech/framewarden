@@ -592,17 +592,25 @@ impl eframe::App for App {
 
 const FPS_STEP: u32 = 5;
 
-/// Command line actions for desktop shortcuts. They change the saved settings;
-/// the layer applies them within a quarter second, an open window within a second.
+/// Command line actions for installers and desktop shortcuts. They change the
+/// saved settings; the layer applies them within a quarter second, an open
+/// window within a second. --install sets up the layer manifests and hotkeys
+/// without opening the window.
 fn run_command(cmd: &str) -> i32 {
     let paths = Paths::new();
     let mut s = config::load(&paths.config_file);
     match cmd {
+        "--install" => {
+            if let Err(e) = install::layer().and_then(|()| install::kde_shortcuts()) {
+                eprintln!("{e}");
+                return 1;
+            }
+        }
         "--toggle" => s.enabled = !s.enabled,
         "--fps-up" => s.fps = config::clamp_fps(s.fps + FPS_STEP),
         "--fps-down" => s.fps = config::clamp_fps(s.fps.saturating_sub(FPS_STEP)),
         _ => {
-            eprintln!("Usage: framewarden [--toggle | --fps-up | --fps-down]");
+            eprintln!("Usage: framewarden [--install | --toggle | --fps-up | --fps-down]");
             return 2;
         }
     }

@@ -33,6 +33,19 @@ makepkg -si
 
 It will also be published to the AUR as `framewarden-git`.
 
+Other distributions (Ubuntu, Fedora, Debian, openSUSE …, glibc 2.31 or newer): build the portable
+archive with `packaging/portable/build.sh` (needs Docker; it compiles inside the Steam Runtime
+"sniper" SDK), then unpack it and run the installer. It installs for the current user only, no root needed:
+
+```
+tar xzf framewarden-0.1.0-x86_64.tar.gz
+cd framewarden-0.1.0-x86_64
+./install.sh            # ./install.sh --uninstall removes it again
+```
+
+The app lands in `~/.local/share/framewarden/app`, with a launcher, `~/.local/bin/framewarden` and the
+Vulkan layer manifests for 64- and 32-bit games.
+
 ## Build
 
 ```
