@@ -126,7 +126,8 @@ impl App {
         let settings = config::load(&paths.config_file);
         let error = config::save(&settings, &paths).err().map(|e| format!("Could not write config: {e}"));
         session::prune(&paths.log_dir, KEEP_LOGS);
-        let games = config::load_games(&paths.games_file);
+        let mut games = config::load_games(&paths.games_file);
+        games.retain(|g, _| !game::is_helper(g));
         let mut app = App {
             paths,
             saved: settings.clone(),
@@ -436,6 +437,55 @@ impl App {
                     }
                 }
             });
+            ui.checkbox(&mut s.short_queue, "Short render queue")
+                .on_hover_text("For Proton games (DXVK, VKD3D-Proton): the game may prepare only one frame ahead, \
+                                so the limit also holds back input. Cuts lag by up to a few frames; can cost FPS when \
+                                the GPU is fully loaded. Changes the launch option below.");
+            ui.label(RichText::new(
+                "Games with AMD Anti-Lag hand the limit to the driver, which waits right before input is read.",
+            ).size(11.0).color(theme::DIM));
+
+            section(ui, "Games");
+            if self.games.is_empty() {
+                ui.label(RichText::new("Games you start with the launch option show up here with their FPS.").size(11.0).color(theme::DIM));
+            }
+            let mut remove = None;
+            let mut games_changed = false;
+            for (name, fps) in &mut self.games {
+                let current = self.game.as_ref() == Some(name);
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Remove").on_hover_text("Forget this game's FPS").clicked() {
+                            remove = Some(name.clone());
+                        }
+                        let r = ui.add(egui::DragValue::new(fps)
+                            .range(config::FPS_RANGE)
+                            .speed(0.2)
+                            .update_while_editing(false)
+                            .min_size(Vec2::new(64.0, ROW_HEIGHT)));
+                        if r.changed() {
+                            games_changed = true;
+                            if current {
+                                s.fps = *fps;
+                            }
+                        }
+                        let text = RichText::new(name.as_str());
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let label = ui.add(egui::Label::new(if current { text.color(theme::ACCENT) } else { text }).truncate());
+                            if current {
+                                label.on_hover_text("Running now");
+                            }
+                        });
+                    });
+                });
+            }
+            if let Some(name) = remove {
+                self.games.remove(&name);
+                games_changed = true;
+            }
+            if games_changed && let Err(e) = config::save_games(&self.games, &self.paths.games_file) {
+                self.error = Some(format!("Could not save per-game FPS: {e}"));
+            }
 
             section(ui, "Overlay");
             ui.horizontal(|ui| {
@@ -455,7 +505,7 @@ impl App {
             }
 
             section(ui, "Steam launch option");
-            let opt = self.paths.launch_option(s.overlay);
+            let opt = self.paths.launch_option(s);
             ui.horizontal(|ui| {
                 let copied = self.copied_at.is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

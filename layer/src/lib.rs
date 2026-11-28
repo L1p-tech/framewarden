@@ -11,6 +11,10 @@
 //!   method=late    (late: wait after present, lowest latency;
 //!                   early: wait before present, most even frame times)
 //!
+//! Games that use AMD Anti-Lag (VK_AMD_anti_lag) get the limit passed to the
+//! driver instead, which then waits right before the game reads input. The
+//! own wait in vkQueuePresentKHR is skipped while that happens.
+//!
 //! Shared file /dev/shm/framewarden-<pid>, little endian:
 //!   0..4   magic "FWL1"
 //!   4..8   u32 number of ring slots
@@ -37,6 +41,7 @@ type DestroyInstance = unsafe extern "system" fn(Handle, *const c_void);
 type CreateDevice = unsafe extern "system" fn(Handle, *const c_void, *const c_void, *mut Handle) -> VkResult;
 type DestroyDevice = unsafe extern "system" fn(Handle, *const c_void);
 type QueuePresent = unsafe extern "system" fn(Handle, *const c_void) -> VkResult;
+type AntiLagUpdate = unsafe extern "system" fn(Handle, *const AntiLagData);
 
 const SUCCESS: VkResult = 0;
 const ERROR_INITIALIZATION_FAILED: VkResult = -3;
@@ -44,6 +49,10 @@ const STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO: i32 = 47;
 const STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO: i32 = 48;
 const LAYER_LINK_INFO: i32 = 0;
 const LAYER_NEGOTIATE_INTERFACE_STRUCT: i32 = 1;
+const ANTI_LAG_MODE_ON: i32 = 1;
+/// The driver's Anti-Lag counts as in charge of the limit while the game
+/// called it this recently.
+const ANTI_LAG_HOLD: Duration = Duration::from_secs(1);
 
 const CONTROL_FILE: &str = "/dev/shm/framewarden.control";
 static CONTROL_BACKUP: LazyLock<Option<std::path::PathBuf>> = LazyLock::new(|| {
@@ -73,6 +82,17 @@ struct LayerCreateInfo {
     p_next: *mut ChainHeader,
     function: i32,
     layer_info: *mut c_void,
+}
+
+/// VkAntiLagDataAMD.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AntiLagData {
+    s_type: i32,
+    p_next: *const c_void,
+    mode: i32,
+    max_fps: u32,
+    presentation_info: *const c_void,
 }
 
 #[repr(C)]
@@ -109,6 +129,7 @@ struct DeviceData {
     next_gdpa: GetDeviceProcAddr,
     present: Option<QueuePresent>,
     destroy: Option<DestroyDevice>,
+    anti_lag: Option<AntiLagUpdate>,
 }
 
 /// Keyed by dispatch key: the loader's dispatch table pointer at the start of
@@ -117,7 +138,8 @@ struct DeviceData {
 static INSTANCES: LazyLock<Mutex<HashMap<usize, InstanceData>>> = LazyLock::new(Default::default);
 static DEVICES: LazyLock<Mutex<HashMap<usize, DeviceData>>> = LazyLock::new(Default::default);
 static RECORDER: LazyLock<Mutex<Option<Recorder>>> = LazyLock::new(|| Mutex::new(Recorder::open()));
-static LIMITER: Mutex<Limiter> = Mutex::new(Limiter { interval: None, early: false, checked: None, deadline: None });
+static LIMITER: Mutex<Limiter> =
+    Mutex::new(Limiter { fps: None, interval: None, early: false, checked: None, deadline: None, anti_lag_at: None });
 
 /// A panic must never cross into the game, so poisoned locks are used as they are.
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -172,10 +194,13 @@ impl Recorder {
 }
 
 struct Limiter {
+    fps: Option<u32>,
     interval: Option<Duration>,
     early: bool,
     checked: Option<Instant>,
     deadline: Option<Instant>,
+    /// Last time the game's Anti-Lag call took over the limit.
+    anti_lag_at: Option<Instant>,
 }
 
 impl Limiter {
@@ -184,7 +209,7 @@ impl Limiter {
             return;
         }
         self.checked = Some(Instant::now());
-        let (mut enabled, mut fps, mut early) = (false, 0.0, false);
+        let (mut enabled, mut fps, mut early) = (false, 0.0_f64, false);
         let control = fs::read_to_string(CONTROL_FILE)
             .or_else(|e| CONTROL_BACKUP.as_ref().map_or(Err(e), fs::read_to_string))
             .unwrap_or_default();
@@ -196,8 +221,13 @@ impl Limiter {
                 _ => {}
             }
         }
-        self.interval = (enabled && fps >= 1.0).then(|| Duration::from_secs_f64(1.0 / fps));
+        self.fps = (enabled && fps >= 1.0).then(|| fps.round() as u32);
+        self.interval = self.fps.map(|_| Duration::from_secs_f64(1.0 / fps));
         self.early = early;
+    }
+
+    fn driver_limits(&self) -> bool {
+        self.anti_lag_at.is_some_and(|t| t.elapsed() < ANTI_LAG_HOLD)
     }
 
     /// Waits until one interval after the previous deadline. A frame that came
@@ -273,7 +303,8 @@ unsafe extern "system" fn create_device(physical: Handle, info: *const c_void, a
         let device = unsafe { *out };
         let present = unsafe { next_gdpa(device, c"vkQueuePresentKHR".as_ptr()) }.map(|f| unsafe { transmute::<_, QueuePresent>(f) });
         let destroy = unsafe { next_gdpa(device, c"vkDestroyDevice".as_ptr()) }.map(|f| unsafe { transmute::<_, DestroyDevice>(f) });
-        lock(&DEVICES).insert(unsafe { dispatch_key(device) }, DeviceData { next_gdpa, present, destroy });
+        let anti_lag = unsafe { next_gdpa(device, c"vkAntiLagUpdateAMD".as_ptr()) }.map(|f| unsafe { transmute::<_, AntiLagUpdate>(f) });
+        lock(&DEVICES).insert(unsafe { dispatch_key(device) }, DeviceData { next_gdpa, present, destroy, anti_lag });
     }
     result
 }
@@ -292,22 +323,50 @@ unsafe extern "system" fn queue_present(queue: Handle, info: *const c_void) -> V
     let Some(present) = lock(&DEVICES).get(&unsafe { dispatch_key(queue) }).and_then(|d| d.present) else {
         return ERROR_INITIALIZATION_FAILED;
     };
-    let early = {
+    let (early, driver_limits) = {
         let mut limiter = lock(&LIMITER);
         limiter.refresh();
-        if limiter.early {
+        let driver_limits = limiter.driver_limits();
+        if limiter.early && !driver_limits {
             limiter.wait();
         }
-        limiter.early
+        (limiter.early, driver_limits)
     };
     if let Some(recorder) = lock(&RECORDER).as_mut() {
         recorder.frame();
     }
     let result = unsafe { present(queue, info) };
-    if !early {
+    if !early && !driver_limits {
         lock(&LIMITER).wait();
     }
     result
+}
+
+/// The frame rate the driver's Anti-Lag should hold: ours while the limiter is
+/// on and the game turned Anti-Lag on, otherwise what the game asked for.
+fn anti_lag_fps(mode: i32, game_fps: u32, limit: Option<u32>) -> Option<u32> {
+    if mode != ANTI_LAG_MODE_ON {
+        return None;
+    }
+    limit.map(|fps| if game_fps == 0 { fps } else { fps.min(game_fps) })
+}
+
+unsafe extern "system" fn anti_lag_update(device: Handle, data: *const AntiLagData) {
+    let Some(next) = lock(&DEVICES).get(&unsafe { dispatch_key(device) }).and_then(|d| d.anti_lag) else {
+        return;
+    };
+    let Some(mut patched) = (unsafe { data.as_ref() }).copied() else {
+        return unsafe { next(device, data) };
+    };
+    let mut limiter = lock(&LIMITER);
+    limiter.refresh();
+    if let Some(fps) = anti_lag_fps(patched.mode, patched.max_fps, limiter.fps) {
+        patched.max_fps = fps;
+        limiter.anti_lag_at = Some(Instant::now());
+        limiter.deadline = None;
+    }
+    drop(limiter);
+    unsafe { next(device, &patched) }
 }
 
 /// Our own entry point for a Vulkan function, if this layer intercepts it.
@@ -339,14 +398,19 @@ unsafe extern "system" fn get_instance_proc_addr(instance: Handle, name: *const 
 }
 
 unsafe extern "system" fn get_device_proc_addr(device: Handle, name: *const c_char) -> VoidFn {
-    if matches!(unsafe { CStr::from_ptr(name).to_bytes() }, b"vkGetDeviceProcAddr" | b"vkDestroyDevice" | b"vkQueuePresentKHR") {
+    let name_bytes = unsafe { CStr::from_ptr(name).to_bytes() };
+    if matches!(name_bytes, b"vkGetDeviceProcAddr" | b"vkDestroyDevice" | b"vkQueuePresentKHR") {
         return unsafe { intercept(name) };
     }
     if device.is_null() {
         return None;
     }
     let next_gdpa = lock(&DEVICES).get(&unsafe { dispatch_key(device) }).map(|d| d.next_gdpa)?;
-    unsafe { next_gdpa(device, name) }
+    let next = unsafe { next_gdpa(device, name) };
+    if name_bytes == b"vkAntiLagUpdateAMD" && next.is_some() {
+        return Some(unsafe { transmute::<AntiLagUpdate, unsafe extern "system" fn()>(anti_lag_update) });
+    }
+    next
 }
 
 /// Entry point the Vulkan loader calls first (loader-layer interface v2).
@@ -365,4 +429,18 @@ pub unsafe extern "system" fn vkNegotiateLoaderLayerInterfaceVersion(v: *mut Neg
     v.get_device_proc_addr = Some(get_device_proc_addr);
     v.get_physical_device_proc_addr = null();
     SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ANTI_LAG_MODE_ON, anti_lag_fps};
+
+    #[test]
+    fn anti_lag_takes_the_limit_only_when_on() {
+        assert_eq!(anti_lag_fps(ANTI_LAG_MODE_ON, 0, Some(90)), Some(90));
+        assert_eq!(anti_lag_fps(ANTI_LAG_MODE_ON, 60, Some(90)), Some(60));
+        assert_eq!(anti_lag_fps(ANTI_LAG_MODE_ON, 0, None), None);
+        assert_eq!(anti_lag_fps(0, 0, Some(90)), None);
+        assert_eq!(anti_lag_fps(2, 0, Some(90)), None);
+    }
 }

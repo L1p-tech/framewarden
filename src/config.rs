@@ -48,6 +48,9 @@ pub struct Settings {
     pub fps: u32,
     pub method: LimitMethod,
     pub overlay: Overlay,
+    /// Let DXVK and VKD3D-Proton queue only one frame, so the limiter holds
+    /// back the game itself instead of only the presentation.
+    pub short_queue: bool,
     /// Seconds after game start until a measurement starts (0 = only by hotkey).
     pub autostart_secs: u32,
     /// Length of one measurement in seconds.
@@ -61,6 +64,7 @@ impl Default for Settings {
             fps: 60,
             method: LimitMethod::Late,
             overlay: Overlay::Off,
+            short_queue: false,
             autostart_secs: 10,
             measure_secs: 30,
         }
@@ -103,14 +107,15 @@ impl Paths {
 
     /// The text the user pastes into a game's Steam launch options. MangoHud
     /// is only started when its overlay is wanted.
-    pub fn launch_option(&self, overlay: Overlay) -> String {
-        if overlay == Overlay::Off {
-            return "FRAMEWARDEN=1 %command%".to_owned();
+    pub fn launch_option(&self, s: &Settings) -> String {
+        let mut opt = String::from("FRAMEWARDEN=1 ");
+        if s.short_queue {
+            opt += "DXVK_CONFIG=\"dxgi.maxFrameLatency = 1; d3d9.maxFrameLatency = 1\" VKD3D_SWAPCHAIN_LATENCY_FRAMES=1 ";
         }
-        format!(
-            "FRAMEWARDEN=1 MANGOHUD_CONFIGFILE=\"{}\" mangohud %command%",
-            self.config_file.display()
-        )
+        if s.overlay != Overlay::Off {
+            opt += &format!("MANGOHUD_CONFIGFILE=\"{}\" mangohud ", self.config_file.display());
+        }
+        opt + "%command%"
     }
 }
 
@@ -125,6 +130,7 @@ pub fn render(s: &Settings, log_dir: &Path) -> String {
     out += &format!("# framewarden_enabled={}\n", s.enabled as u8);
     out += &format!("# framewarden_fps={}\n", s.fps);
     out += &format!("# framewarden_overlay={}\n", s.overlay.as_str());
+    out += &format!("# framewarden_short_queue={}\n", s.short_queue as u8);
 
     // Framewarden's Vulkan layer limits; a second limiter in MangoHud would fight it.
     // The method is kept here only so load() can read it back.
@@ -197,6 +203,7 @@ pub fn load(path: &Path) -> Settings {
                     _ => Overlay::Off,
                 }
             }
+            "framewarden_short_queue" => s.short_queue = val.trim() == "1",
             "fps_limit_method" => {
                 s.method = if val.trim() == "early" { LimitMethod::Early } else { LimitMethod::Late }
             }
@@ -266,6 +273,7 @@ mod tests {
             fps: 141,
             method: LimitMethod::Late,
             overlay: Overlay::Graph,
+            short_queue: true,
             autostart_secs: 0,
             measure_secs: 45,
         };
@@ -286,5 +294,17 @@ mod tests {
         save_games(&games, &paths.games_file).unwrap();
         assert_eq!(load_games(&paths.games_file), games);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn launch_option() {
+        let paths = Paths::new();
+        let s = Settings::default();
+        assert_eq!(paths.launch_option(&s), "FRAMEWARDEN=1 %command%");
+        let short = Settings { short_queue: true, ..s };
+        assert_eq!(
+            paths.launch_option(&short),
+            "FRAMEWARDEN=1 DXVK_CONFIG=\"dxgi.maxFrameLatency = 1; d3d9.maxFrameLatency = 1\" VKD3D_SWAPCHAIN_LATENCY_FRAMES=1 %command%"
+        );
     }
 }

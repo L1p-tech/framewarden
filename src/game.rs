@@ -9,6 +9,15 @@ const ENABLE_ENV: &[u8] = b"FRAMEWARDEN=1";
 /// launcher shells, Proton and wine helpers that inherit the variable.
 const LAYER_LIB: &str = "libframewarden_layer.so";
 
+/// Launchers and Proton helpers that draw their own windows with Vulkan. They
+/// get the layer too, but the limit belongs to the game they start.
+const HELPERS: &[&str] = &["xalia.exe", "steam.exe", "steamwebhelper.exe", "explorer.exe"];
+
+pub fn is_helper(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.contains("launcher") || HELPERS.contains(&name.as_str())
+}
+
 /// Name of the running process that has Framewarden's layer loaded, i.e. the
 /// game the limit currently applies to.
 pub fn running() -> Option<String> {
@@ -29,7 +38,7 @@ pub fn running() -> Option<String> {
         if !maps.contains(LAYER_LIB) {
             return None;
         }
-        process_name(&dir)
+        process_name(&dir).filter(|n| !is_helper(n))
     })
 }
 
@@ -42,4 +51,19 @@ fn process_name(dir: &Path) -> Option<String> {
         return Some(name.to_owned());
     }
     fs::read_to_string(dir.join("comm")).ok().map(|c| c.trim().to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_helper;
+
+    #[test]
+    fn skips_launchers_and_helpers() {
+        for name in ["BmLauncher.exe", "REDlauncher.exe", "xalia.exe", "Launcher.exe"] {
+            assert!(is_helper(name), "{name}");
+        }
+        for name in ["witcher3.exe", "BatmanAC.exe", "vkcube"] {
+            assert!(!is_helper(name), "{name}");
+        }
+    }
 }

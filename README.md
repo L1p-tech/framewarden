@@ -24,6 +24,8 @@
 - **Per-game limits.** Remembers the FPS for each game and switches automatically.
 - **Changes apply live.** Raise or lower the limit while the game runs, no restart needed.
 - **Two pacing modes.** *Late* gives the lowest latency, *early* gives the evenest frame times.
+- **Less input lag in Proton games.** *Short render queue* stops DXVK and VKD3D-Proton from preparing frames ahead. Games with AMD Anti-Lag hand the limit to the driver, which waits right before input is read.
+- **Game list.** Change or remove the FPS remembered for each game in the settings.
 - **Hotkeys.** Toggle the limiter or change the FPS from inside the game.
 - **GPU readout.** Shows power draw and temperature (AMD).
 - **64- and 32-bit games.** Includes a layer for each.
