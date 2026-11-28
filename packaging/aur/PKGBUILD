@@ -1,0 +1,57 @@
+# Maintainer: L1p-tech <275061468+L1p-tech@users.noreply.github.com>
+pkgname=framewarden-git
+_pkgname=framewarden
+pkgver=0.1.0.r0.g0000000
+pkgrel=1
+pkgdesc="Frame limiter for Linux games: precise Vulkan-layer limiting with a live frame-time graph"
+arch=('x86_64')
+url="https://github.com/L1p-tech/framewarden"
+license=('MIT')
+depends=('gcc-libs' 'glibc' 'vulkan-icd-loader' 'libxkbcommon' 'wayland' 'libglvnd')
+makedepends=('cargo' 'git')
+optdepends=('mangohud: optional in-game overlay'
+            'kscreen: refresh rate and VRR detection on KDE Plasma')
+provides=("$_pkgname")
+conflicts=("$_pkgname")
+source=("git+$url.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$_pkgname"
+  printf "%s.r%s.g%s" \
+    "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" \
+    "$(git rev-list --count HEAD)" \
+    "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+  cd "$_pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$_pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release --workspace
+}
+
+check() {
+  cd "$_pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo test --frozen --release --workspace
+}
+
+package() {
+  cd "$_pkgname"
+  install -Dm755 target/release/framewarden "$pkgdir/usr/bin/framewarden"
+  install -Dm755 target/release/libframewarden_layer.so "$pkgdir/usr/lib/libframewarden_layer.so"
+  install -dm755 "$pkgdir/usr/share/vulkan/implicit_layer.d"
+  sed 's#@LIBRARY_PATH@#/usr/lib/libframewarden_layer.so#' layer/framewarden_layer.json.in \
+    > "$pkgdir/usr/share/vulkan/implicit_layer.d/framewarden_layer.json"
+  install -Dm644 assets/framewarden.desktop "$pkgdir/usr/share/applications/framewarden.desktop"
+  install -Dm644 assets/framewarden.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/framewarden.svg"
+  install -Dm644 assets/framewarden.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/framewarden.png"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

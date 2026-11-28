@@ -22,11 +22,19 @@ fn write_if_changed(file: &Path, content: &str) -> std::io::Result<()> {
     fs::write(file, content)
 }
 
-/// Implicit layer manifest pointing at the library next to this executable.
-/// The layer only activates in games started with FRAMEWARDEN=1.
+/// Where distribution packages put the layer manifest.
+const SYSTEM_MANIFEST: &str = "/usr/share/vulkan/implicit_layer.d/framewarden_layer.json";
+
+/// Implicit layer manifest pointing at the library next to this executable,
+/// for builds run from the source tree or an unpacked archive. A system-wide
+/// installation brings its own manifest. The layer only activates in games
+/// started with FRAMEWARDEN=1.
 pub fn layer() -> Result<(), String> {
     let lib = exe()?.with_file_name("libframewarden_layer.so");
     if !lib.exists() {
+        if Path::new(SYSTEM_MANIFEST).exists() {
+            return Ok(());
+        }
         return Err(format!("Vulkan layer missing: {}", lib.display()));
     }
     let path = serde_json::Value::String(lib.to_string_lossy().into_owned()).to_string();
