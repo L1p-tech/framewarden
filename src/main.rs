@@ -1,0 +1,636 @@
+mod config;
+mod display;
+mod game;
+mod gpu;
+mod install;
+mod live;
+mod session;
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime};
+
+use config::{LimitMethod, Overlay, Paths, Settings};
+use eframe::egui::{self, Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke, Vec2};
+use egui_plot::{HLine, Line, Plot, PlotPoints};
+
+/// Wait this long after the last change before writing, so dragging the FPS
+/// value does not make MangoHud reload on every step.
+const SAVE_DELAY: Duration = Duration::from_millis(400);
+const KEEP_LOGS: usize = 20;
+const ROW_HEIGHT: f32 = 28.0;
+/// Repaint interval while live data comes in (about 60 FPS for a smoothly scrolling graph).
+const LIVE_REPAINT: Duration = Duration::from_millis(16);
+const LIVE_STATS_INTERVAL: Duration = Duration::from_millis(500);
+
+mod theme {
+    use super::Color32;
+    pub const BG: Color32 = Color32::from_rgb(32, 32, 32);
+    pub const FIELD: Color32 = Color32::from_rgb(45, 45, 45);
+    pub const HOVER: Color32 = Color32::from_rgb(58, 58, 58);
+    pub const TEXT: Color32 = Color32::from_rgb(225, 225, 225);
+    pub const DIM: Color32 = Color32::from_rgb(145, 145, 145);
+    pub const GUIDE: Color32 = Color32::from_rgb(105, 105, 105);
+    pub const ACCENT: Color32 = Color32::from_rgb(46, 196, 134);
+    pub const ACCENT_BG: Color32 = Color32::from_rgb(32, 70, 56);
+    pub const CAUTION: Color32 = Color32::from_rgb(235, 180, 70);
+    pub const WARN: Color32 = Color32::from_rgb(230, 120, 95);
+}
+
+fn apply_theme(ctx: &egui::Context) {
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = theme::BG;
+    v.window_fill = theme::BG;
+    v.extreme_bg_color = theme::FIELD;
+    v.override_text_color = Some(theme::TEXT);
+    v.selection.bg_fill = theme::ACCENT_BG;
+    v.selection.stroke = Stroke::new(1.0, theme::ACCENT);
+    for (w, fill) in [
+        (&mut v.widgets.inactive, theme::FIELD),
+        (&mut v.widgets.hovered, theme::HOVER),
+        (&mut v.widgets.active, theme::HOVER),
+    ] {
+        w.weak_bg_fill = fill;
+        w.bg_fill = fill;
+        w.bg_stroke = Stroke::NONE;
+        w.corner_radius = CornerRadius::same(4);
+    }
+    ctx.set_visuals(v);
+    ctx.all_styles_mut(|s| {
+        s.spacing.item_spacing = Vec2::new(6.0, 6.0);
+        s.spacing.button_padding = Vec2::new(10.0, 4.0);
+        s.spacing.interact_size.y = ROW_HEIGHT;
+    });
+}
+
+fn section(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(6.0);
+    ui.label(RichText::new(title).size(11.0).color(theme::DIM));
+}
+
+fn choice(ui: &mut egui::Ui, selected: bool, text: &str) -> egui::Response {
+    let rich = RichText::new(text);
+    ui.add(egui::Button::selectable(selected, if selected { rich.color(theme::ACCENT) } else { rich }))
+}
+
+/// Verdict and colour for a measurement, judged by frame time jitter.
+fn smoothness(jitter_ms: f64) -> (&'static str, Color32) {
+    if jitter_ms < 1.0 {
+        ("Smooth", theme::ACCENT)
+    } else if jitter_ms < 3.0 {
+        ("Minor stutters", theme::CAUTION)
+    } else {
+        ("Stutters", theme::WARN)
+    }
+}
+
+fn method_name(m: LimitMethod) -> &'static str {
+    match m {
+        LimitMethod::Late => "Low latency",
+        LimitMethod::Early => "Smooth",
+    }
+}
+
+struct App {
+    paths: Paths,
+    settings: Settings,
+    saved: Settings,
+    changed_at: Option<Instant>,
+    error: Option<String>,
+    copied_at: Option<Instant>,
+    show_settings: bool,
+    game: Option<String>,
+    games: BTreeMap<String, u32>,
+    gpu: Option<gpu::Gpu>,
+    gpu_reading: Option<gpu::Reading>,
+    /// Frame times from the Vulkan layer while a game runs, with their stats.
+    live: Option<(Vec<f64>, session::Stats)>,
+    live_file: Option<PathBuf>,
+    /// The last seconds of the most recent game, shown after it closed.
+    last_live: Option<(Vec<f64>, session::Stats)>,
+    mangohud_installed: bool,
+    install_error: Option<String>,
+    /// Full path of this binary, for the hotkey commands shown in the settings.
+    exe: String,
+    live_stats_at: Instant,
+    session: Option<session::Session>,
+    last_scan: Instant,
+    display: Option<display::Display>,
+}
+
+impl App {
+    fn new(ctx: &egui::Context) -> Self {
+        apply_theme(ctx);
+        let paths = Paths::new();
+        config::migrate_from_working_title(&paths);
+        let settings = config::load(&paths.config_file);
+        let error = config::save(&settings, &paths).err().map(|e| format!("Could not write config: {e}"));
+        session::prune(&paths.log_dir, KEEP_LOGS);
+        let games = config::load_games(&paths.games_file);
+        let mut app = App {
+            paths,
+            saved: settings.clone(),
+            settings,
+            changed_at: None,
+            error,
+            copied_at: None,
+            show_settings: false,
+            game: None,
+            games,
+            gpu: gpu::Gpu::detect(),
+            gpu_reading: None,
+            live: None,
+            live_file: None,
+            last_live: None,
+            mangohud_installed: config::mangohud_installed(),
+            install_error: install::layer().and_then(|()| install::kde_shortcuts()).err(),
+            exe: std::env::current_exe().map_or_else(|_| "framewarden".to_owned(), |p| p.display().to_string()),
+            live_stats_at: Instant::now(),
+            session: None,
+            last_scan: Instant::now() - Duration::from_secs(10),
+            display: display::detect(),
+        };
+        app.scan();
+        app
+    }
+
+    fn target(&self) -> Option<u32> {
+        self.settings.enabled.then_some(self.settings.fps)
+    }
+
+    fn scan(&mut self) {
+        self.last_scan = Instant::now();
+        self.gpu_reading = self.gpu.as_ref().and_then(|g| g.read());
+        self.live_file = live::find();
+        self.adopt_external_change();
+        let game = game::running();
+        if game != self.game {
+            if let Some(g) = &game {
+                match self.games.get(g) {
+                    Some(&fps) => self.settings.fps = fps,
+                    None => self.remember_fps(g.clone()),
+                }
+            }
+            self.game = game;
+        }
+        let Some((path, modified)) = session::newest_log(&self.paths.log_dir) else { return };
+        let is_new = self.session.as_ref().is_none_or(|s| s.path != path || s.modified != modified);
+        if is_new {
+            if let Some(s) = session::load(&path, modified, self.target()) {
+                self.session = Some(s);
+            }
+        }
+    }
+
+    /// Picks up settings changed outside the window, e.g. by a hotkey command,
+    /// unless an own change is still waiting to be saved.
+    fn adopt_external_change(&mut self) {
+        if self.settings != self.saved || !self.paths.config_file.exists() {
+            return;
+        }
+        let on_disk = config::load(&self.paths.config_file);
+        if on_disk != self.saved {
+            self.settings = on_disk.clone();
+            self.saved = on_disk;
+            self.remember_current_fps();
+        }
+    }
+
+    fn remember_current_fps(&mut self) {
+        if let Some(g) = self.game.clone() {
+            if self.games.get(&g) != Some(&self.settings.fps) {
+                self.remember_fps(g);
+            }
+        }
+    }
+
+    fn remember_fps(&mut self, game: String) {
+        self.games.insert(game, self.settings.fps);
+        if let Err(e) = config::save_games(&self.games, &self.paths.games_file) {
+            self.error = Some(format!("Could not save per-game FPS: {e}"));
+        }
+    }
+
+    fn save_if_due(&mut self) {
+        if self.settings != self.saved && self.changed_at.is_none() {
+            self.changed_at = Some(Instant::now());
+        }
+        let Some(t) = self.changed_at else { return };
+        if t.elapsed() < SAVE_DELAY {
+            return;
+        }
+        self.changed_at = None;
+        match config::save(&self.settings, &self.paths) {
+            Ok(()) => {
+                self.saved = self.settings.clone();
+                self.error = None;
+                let target = self.target();
+                if let Some(s) = &mut self.session {
+                    s.stats = session::compute(&s.frametimes, target);
+                }
+                self.remember_current_fps();
+            }
+            Err(e) => self.error = Some(format!("Could not write config: {e}")),
+        }
+    }
+
+    fn toolbar_ui(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let menu = ui
+                .add(egui::Button::selectable(self.show_settings, "").min_size(Vec2::new(ROW_HEIGHT + 4.0, ROW_HEIGHT)))
+                .on_hover_text("Settings");
+            if menu.clicked() {
+                self.show_settings = !self.show_settings;
+            }
+            let c = menu.rect.center();
+            let color = if self.show_settings { theme::ACCENT } else { theme::TEXT };
+            for dy in [-4.0, 0.0, 4.0] {
+                ui.painter().line_segment(
+                    [egui::pos2(c.x - 6.0, c.y + dy), egui::pos2(c.x + 6.0, c.y + dy)],
+                    Stroke::new(1.5, color),
+                );
+            }
+
+            let on = self.settings.enabled;
+            let power = egui::Button::selectable(on, RichText::new(if on { "ON" } else { "OFF" }).strong().color(if on { theme::ACCENT } else { theme::DIM }))
+                .min_size(Vec2::new(48.0, ROW_HEIGHT));
+            if ui.add(power).on_hover_text("Turn the limiter on or off").clicked() {
+                self.settings.enabled = !on;
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new("FPS").color(theme::DIM));
+                ui.add_enabled(
+                    on,
+                    egui::DragValue::new(&mut self.settings.fps)
+                        .range(config::FPS_RANGE)
+                        .speed(0.2)
+                        .update_while_editing(false)
+                        .min_size(Vec2::new(64.0, ROW_HEIGHT)),
+                )
+                .on_hover_text("Drag or click to type");
+            });
+        });
+    }
+
+    fn info_ui(&self, ui: &mut egui::Ui) {
+        let s = &self.settings;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            match (&self.game, s.enabled) {
+                (Some(g), true) => {
+                    ui.label(RichText::new("Limiting:").color(theme::DIM));
+                    ui.label(g).on_hover_text("The FPS limit is remembered for this game.");
+                }
+                (Some(g), false) => {
+                    ui.label(RichText::new("Running:").color(theme::DIM));
+                    ui.label(g);
+                    ui.label(RichText::new("·  limiter off").color(theme::DIM));
+                }
+                (None, _) => {
+                    ui.label(RichText::new("No game running").color(theme::DIM))
+                        .on_hover_text("Start a game with the Steam launch option from the settings.");
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            if s.enabled {
+                ui.label(RichText::new(format!(
+                    "{} FPS  ·  {:.2} ms  ·  {}", s.fps, 1000.0 / s.fps as f64, method_name(s.method)
+                )).color(theme::DIM));
+            }
+            if let Some(r) = &self.gpu_reading {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(format!("GPU {:.0} W  ·  {:.0} °C", r.watts, r.celsius)).color(theme::DIM))
+                        .on_hover_text("Live power draw and temperature of the graphics card. A limit keeps both down.");
+                });
+            }
+        });
+
+        let measurement = if let Some((_, st)) = &self.live {
+            Some(("Live".to_owned(), st, String::new()))
+        } else if let Some((_, st)) = &self.last_live {
+            Some(("Last session".to_owned(), st, String::new()))
+        } else {
+            self.session.as_ref().map(|sess| {
+                let ago = SystemTime::now().duration_since(sess.modified).unwrap_or_default().as_secs();
+                let ago = if ago < 90 { format!("  ·  {ago} s ago") } else { format!("  ·  {} min ago", ago / 60) };
+                let game = sess.path.file_stem().and_then(|n| n.to_str()).and_then(|n| n.split('_').next()).unwrap_or("game");
+                (game.to_owned(), &sess.stats, ago)
+            })
+        };
+        if let Some((source, st, ago)) = measurement {
+            let (verdict, color) = smoothness(st.jitter_ms);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(RichText::new(format!("{source}  ·")).color(theme::DIM));
+                let r = ui.label(RichText::new(verdict).color(color));
+                if color != theme::ACCENT {
+                    r.on_hover_text("Spikes mean the PC or the game cannot hold the target. Lower the limit or the graphics settings until the line stays flat.");
+                }
+                ui.label(RichText::new(format!(
+                    "·  avg {:.0}  ·  1% low {:.0}  ·  jitter {:.2} ms{ago}",
+                    st.avg_fps, st.low1_fps, st.jitter_ms
+                )).color(theme::DIM));
+            });
+        }
+        for e in [&self.error, &self.install_error].into_iter().flatten() {
+            ui.label(RichText::new(e).color(theme::WARN));
+        }
+    }
+
+    fn graph_ui(&self, ui: &mut egui::Ui) {
+        let height = ui.available_height().max(80.0);
+        egui::Frame::new().fill(theme::FIELD).corner_radius(CornerRadius::same(4)).show(ui, |ui| {
+            ui.set_min_size(Vec2::new(ui.available_width(), height));
+            let from_layer = self.live.as_ref().or(self.last_live.as_ref());
+            let data = match (from_layer, &self.session) {
+                (Some((frames, stats)), _) => Some((frames, stats)),
+                (None, Some(s)) => Some((&s.frametimes, &s.stats)),
+                (None, None) => None,
+            };
+            let Some((frametimes, stats)) = data else {
+                ui.centered_and_justified(|ui| {
+                    ui.label(RichText::new("Start a game with the launch option from the settings.").color(theme::DIM));
+                });
+                return;
+            };
+            let target_ms = self.target().map(|t| 1000.0 / t as f64);
+            let max = frametimes.iter().cloned().fold(0.0, f64::max);
+            let is_live = from_layer.is_some();
+            let points: PlotPoints = if is_live {
+                // Time axis ending now, so the graph scrolls evenly whatever the frame rate.
+                let mut t = 0.0;
+                let mut pts: Vec<[f64; 2]> = frametimes.iter().rev().map(|ft| {
+                    let p = [-t, *ft];
+                    t += ft / 1000.0;
+                    p
+                }).collect();
+                pts.reverse();
+                pts.into()
+            } else {
+                frametimes.iter().enumerate().map(|(i, ft)| [i as f64, *ft]).collect()
+            };
+            let mut plot = Plot::new("frametimes");
+            if is_live {
+                plot = plot.include_x(-live::WINDOW_MS / 1000.0).include_x(0.0);
+            }
+            plot
+                .height(height)
+                .show_background(false)
+                .show_axes(false)
+                .show_x(false)
+                .show_y(false)
+                .allow_drag(false)
+                .allow_zoom(false)
+                .allow_scroll(false)
+                .allow_boxed_zoom(false)
+                .allow_double_click_reset(false)
+                .set_margin_fraction(Vec2::new(0.0, 0.05))
+                .include_y(0.0)
+                .include_y((max * 1.15).max(target_ms.unwrap_or(0.0) * 2.0))
+                .show(ui, |p| {
+                    p.line(Line::new("frame time", points).color(smoothness(stats.jitter_ms).1).width(1.5).fill(0.0).fill_alpha(0.3));
+                    if let Some(t) = target_ms {
+                        p.hline(HLine::new("target", t).color(theme::GUIDE).width(1.0));
+                    }
+                });
+        });
+    }
+
+    fn settings_ui(&mut self, ui: &mut egui::Ui) {
+        let display = self.display.clone();
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            let s = &mut self.settings;
+
+            section(ui, "Presets");
+            let mut presets: Vec<(u32, String, &str)> = [30, 40, 60, 90, 120, 144].iter().map(|p| (*p, p.to_string(), "")).collect();
+            if let Some(d) = &display {
+                let hz = d.hz();
+                presets.push((hz / 4, format!("{} (Hz/4)", hz / 4), "A quarter of the refresh rate: every frame stays on screen for exactly four refreshes"));
+                presets.push((hz / 3, format!("{} (Hz/3)", hz / 3), "A third of the refresh rate: every frame stays on screen for exactly three refreshes"));
+                presets.push((hz / 2, format!("{} (Hz/2)", hz / 2), "Half the refresh rate: even pacing without VRR"));
+                presets.push((d.vrr_cap(), format!("{} (VRR)", d.vrr_cap()), "Just below the refresh rate so FreeSync never turns off"));
+                presets.push((hz, format!("{hz} (Hz)"), "Same as the refresh rate"));
+            }
+            presets.sort_by_key(|p| p.0);
+            presets.dedup_by_key(|p| p.0);
+            ui.horizontal_wrapped(|ui| {
+                for (fps, label, hint) in &presets {
+                    let r = choice(ui, s.fps == *fps, label);
+                    let r = if hint.is_empty() { r } else { r.on_hover_text(*hint) };
+                    if r.clicked() {
+                        s.fps = *fps;
+                    }
+                }
+            });
+
+            section(ui, "Mode");
+            ui.horizontal(|ui| {
+                for (m, hint) in [
+                    (LimitMethod::Late, "Waits after the frame is shown. Least input lag."),
+                    (LimitMethod::Early, "Waits before the frame is shown. Most even frame times, a bit more lag."),
+                ] {
+                    if choice(ui, s.method == m, method_name(m)).on_hover_text(hint).clicked() {
+                        s.method = m;
+                    }
+                }
+            });
+
+            section(ui, "Overlay");
+            ui.horizontal(|ui| {
+                for (val, name) in [(Overlay::Off, "Off"), (Overlay::Compact, "FPS"), (Overlay::Graph, "FPS + graph")] {
+                    if choice(ui, s.overlay == val, name).clicked() {
+                        s.overlay = val;
+                    }
+                }
+            });
+            if s.overlay != Overlay::Off {
+                let (text, color) = if self.mangohud_installed {
+                    ("The overlay comes from MangoHud and changes the launch option below.", theme::DIM)
+                } else {
+                    ("The overlay needs MangoHud, which is not installed.", theme::WARN)
+                };
+                ui.label(RichText::new(text).size(11.0).color(color));
+            }
+
+            section(ui, "Steam launch option");
+            let opt = self.paths.launch_option(s.overlay);
+            ui.horizontal(|ui| {
+                let copied = self.copied_at.is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(egui::Button::new(if copied { "Copied" } else { "Copy" }).min_size(Vec2::new(64.0, ROW_HEIGHT))).clicked() {
+                        ui.ctx().copy_text(opt.clone());
+                        self.copied_at = Some(Instant::now());
+                    }
+                    ui.add(egui::TextEdit::singleline(&mut opt.as_str())
+                        .desired_width(ui.available_width())
+                        .font(egui::TextStyle::Monospace));
+                });
+            });
+            if s.overlay != Overlay::Off {
+                ui.label(RichText::new(format!(
+                    "In game: {} record measurement  ·  {} overlay",
+                    config::LOG_HOTKEY, config::OVERLAY_HOTKEY
+                )).size(11.0).color(theme::DIM));
+            }
+
+            section(ui, "Hotkeys");
+            ui.label(RichText::new(
+                "On KDE Plasma these keys are set up automatically and work from the next login; change them in \
+                 System Settings → Keyboard → Shortcuts → Framewarden. On other desktops, bind the commands yourself.",
+            ).size(11.0).color(theme::DIM));
+            for (keys, arg, what) in [
+                ("Alt+Shift+L", "--toggle", "limiter on/off"),
+                ("Alt+Shift+↑", "--fps-up", "+5 FPS"),
+                ("Alt+Shift+↓", "--fps-down", "−5 FPS"),
+            ] {
+                ui.horizontal(|ui| {
+                    ui.add_sized([84.0, ROW_HEIGHT], egui::Label::new(RichText::new(keys).size(11.0)));
+                    ui.label(RichText::new(what).size(11.0).color(theme::DIM));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let cmd = format!("{} {arg}", self.exe);
+                        ui.add(egui::TextEdit::singleline(&mut cmd.as_str())
+                            .desired_width(ui.available_width())
+                            .font(egui::TextStyle::Monospace));
+                    });
+                });
+            }
+
+            if let Some(d) = &display {
+                section(ui, "Display");
+                let vrr = match d.vrr {
+                    Some(true) => RichText::new("VRR on").color(theme::ACCENT),
+                    Some(false) => RichText::new("VRR off").color(theme::WARN),
+                    None => RichText::new("VRR unknown").color(theme::DIM),
+                };
+                ui.horizontal(|ui| {
+                    ui.label(format!("{}  ·  {:.0} Hz  ·", d.name, d.refresh));
+                    ui.label(vrr);
+                });
+            }
+
+            section(ui, "Setup");
+            let mut tips: Vec<(String, Color32)> = Vec::new();
+            if let Some(d) = &display {
+                if s.fps > d.hz() {
+                    tips.push((format!("Your limit is above {} Hz. Frames above the refresh rate are never shown.", d.hz()), theme::WARN));
+                }
+                match d.vrr {
+                    Some(true) => tips.push((format!("Adaptive Sync is on. Keep the limit at {} FPS or lower so it stays active.", d.vrr_cap()), theme::DIM)),
+                    Some(false) => tips.push(("Fixed refresh rate: turn on V-Sync in the game against tearing, or enable Adaptive Sync in System Settings → Display.".to_owned(), theme::DIM)),
+                    None => {}
+                }
+            }
+            for tip in [
+                "Turn off in-game and driver frame limiters so only one limiter runs.",
+                "Turn on motion blur in the game: it smooths camera movement between frames.",
+                "Play with a gamepad: analog sticks feel smooth at a lower FPS than a mouse.",
+            ] {
+                tips.push((tip.to_owned(), theme::DIM));
+            }
+            for (tip, color) in tips {
+                ui.label(RichText::new(format!("•  {tip}")).size(11.0).color(color));
+            }
+            section(ui, "Frame generation");
+            ui.label(RichText::new(
+                "The limit counts generated frames too. Keep at least 50–60 real FPS for responsive controls: \
+                 100–120 FPS with 2×, 150–180 FPS with 3×, 200–240 FPS with 4×. \
+                 With Lossless Scaling (LSFG) set the limit to 50–60 FPS; LSFG multiplies it afterwards.",
+            ).size(11.0).color(theme::DIM));
+
+            section(ui, "Anti-cheat");
+            ui.label(RichText::new(
+                "The launch option loads Framewarden's Vulkan layer into the game. Online games with anti-cheat (EAC, BattlEye) \
+                 may not allow that. Check the game's rules first; use at your own risk.",
+            ).size(11.0).color(theme::DIM));
+        });
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if self.last_scan.elapsed() >= Duration::from_secs(1) {
+            self.scan();
+        }
+        let frames = self.live_file.as_deref().and_then(live::read);
+        let previous = self.live.take();
+        match (frames, previous) {
+            (Some(frames), previous) => {
+                // The graph follows every repaint; the numbers only twice a second so they stay readable.
+                let stats = match previous {
+                    Some((_, stats)) if self.live_stats_at.elapsed() < LIVE_STATS_INTERVAL => stats,
+                    _ => {
+                        self.live_stats_at = Instant::now();
+                        session::compute(&frames, self.target())
+                    }
+                };
+                self.live = Some((frames, stats));
+            }
+            (None, Some(previous)) => self.last_live = Some(previous),
+            (None, None) => {}
+        }
+        let ctx = ui.ctx().clone();
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(theme::BG).inner_margin(Margin::same(12)))
+            .show(ui, |ui| {
+                self.toolbar_ui(ui);
+                ui.add_space(2.0);
+                self.info_ui(ui);
+                if self.show_settings {
+                    self.settings_ui(ui);
+                } else {
+                    self.graph_ui(ui);
+                }
+            });
+        self.save_if_due();
+        // Keep polling for new logs and pending saves without burning CPU.
+        let graph_live = self.live.is_some() && !self.show_settings;
+        ctx.request_repaint_after(if graph_live { LIVE_REPAINT } else { Duration::from_millis(250) });
+    }
+}
+
+const FPS_STEP: u32 = 5;
+
+/// Command line actions for desktop shortcuts. They change the saved settings;
+/// the layer applies them within a quarter second, an open window within a second.
+fn run_command(cmd: &str) -> i32 {
+    let paths = Paths::new();
+    let mut s = config::load(&paths.config_file);
+    match cmd {
+        "--toggle" => s.enabled = !s.enabled,
+        "--fps-up" => s.fps = config::clamp_fps(s.fps + FPS_STEP),
+        "--fps-down" => s.fps = config::clamp_fps(s.fps.saturating_sub(FPS_STEP)),
+        _ => {
+            eprintln!("Usage: framewarden [--toggle | --fps-up | --fps-down]");
+            return 2;
+        }
+    }
+    match config::save(&s, &paths) {
+        Ok(()) => {
+            println!("Limiter {}, {} FPS", if s.enabled { "on" } else { "off" }, s.fps);
+            0
+        }
+        Err(e) => {
+            eprintln!("Could not write config: {e}");
+            1
+        }
+    }
+}
+
+fn main() -> eframe::Result {
+    if let Some(cmd) = std::env::args().nth(1) {
+        std::process::exit(run_command(&cmd));
+    }
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/framewarden.png")).expect("embedded icon is a valid PNG");
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Framewarden")
+            .with_app_id("framewarden")
+            .with_icon(icon)
+            .with_inner_size([440.0, 320.0])
+            .with_min_inner_size([380.0, 260.0]),
+        ..Default::default()
+    };
+    eframe::run_native("Framewarden", options, Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))))
+}

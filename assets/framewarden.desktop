@@ -1,0 +1,27 @@
+[Desktop Entry]
+Type=Application
+Name=Framewarden
+GenericName=Frame Rate Limiter
+Comment=Smooth, even frame pacing for your games
+Exec=framewarden
+Icon=framewarden
+Terminal=false
+Categories=Game;
+Keywords=fps;limiter;frame;pacing;vrr;
+StartupWMClass=framewarden
+Actions=toggle;fps-up;fps-down;
+
+[Desktop Action toggle]
+Name=Toggle Limiter
+Exec=framewarden --toggle
+X-KDE-Shortcuts=Alt+Shift+L
+
+[Desktop Action fps-up]
+Name=Raise FPS Limit by 5
+Exec=framewarden --fps-up
+X-KDE-Shortcuts=Alt+Shift+Up
+
+[Desktop Action fps-down]
+Name=Lower FPS Limit by 5
+Exec=framewarden --fps-down
+X-KDE-Shortcuts=Alt+Shift+Down

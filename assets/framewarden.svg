@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="fill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2ec486" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#2ec486" stop-opacity="0.08"/>
+    </linearGradient>
+    <clipPath id="tile"><rect x="16" y="16" width="224" height="224" rx="48"/></clipPath>
+  </defs>
+  <rect x="16" y="16" width="224" height="224" rx="48" fill="#202020"/>
+  <g clip-path="url(#tile)">
+    <g stroke="#2d2d2d" stroke-width="3">
+      <line x1="64" y1="16" x2="64" y2="240"/>
+      <line x1="112" y1="16" x2="112" y2="240"/>
+      <line x1="160" y1="16" x2="160" y2="240"/>
+      <line x1="208" y1="16" x2="208" y2="240"/>
+    </g>
+    <polyline points="16,118 28,98 38,140 48,104 58,132 68,112 78,124 88,116 100,120 112,118"
+      fill="none" stroke="#8a8a8a" stroke-width="7" stroke-linejoin="round" stroke-linecap="round"/>
+    <path d="M112 118 H240 V240 H112 Z" fill="url(#fill)"/>
+    <line x1="112" y1="118" x2="240" y2="118" stroke="#2ec486" stroke-width="10" stroke-linecap="round"/>
+  </g>
+</svg>
