@@ -1195,7 +1195,7 @@ dependencies = [
 
 [[package]]
 name = "framewarden"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dirs",
  "eframe",
@@ -1205,7 +1205,7 @@ dependencies = [
 
 [[package]]
 name = "framewarden_layer"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "futures-core"
