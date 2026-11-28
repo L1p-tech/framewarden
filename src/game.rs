@@ -9,17 +9,20 @@ const ENABLE_ENV: &[u8] = b"FRAMEWARDEN=1";
 /// launcher shells, Proton and wine helpers that inherit the variable.
 const LAYER_LIB: &str = "libframewarden_layer.so";
 
-/// Launchers and Proton helpers that draw their own windows with Vulkan. They
-/// get the layer too, but the limit belongs to the game they start.
+/// Launchers, overlays and Proton helpers that use Vulkan for their own
+/// windows. They get the layer too, but the limit belongs to the game.
 const HELPERS: &[&str] = &["xalia.exe", "steam.exe", "steamwebhelper.exe", "explorer.exe"];
+const HELPER_PARTS: &[&str] = &["launcher", "overlay", "crashreport"];
 
 pub fn is_helper(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    name.contains("launcher") || HELPERS.contains(&name.as_str())
+    HELPER_PARTS.iter().any(|p| name.contains(p)) || HELPERS.contains(&name.as_str())
 }
 
 /// Name of the running process that has Framewarden's layer loaded, i.e. the
-/// game the limit currently applies to.
+/// game the limit currently applies to. A process that presents frames has a
+/// live file from the layer; the one that presented last wins over helpers
+/// that only load Vulkan, such as store overlays.
 pub fn running() -> Option<String> {
     let mut pids: Vec<u32> = fs::read_dir("/proc")
         .ok()?
@@ -28,7 +31,7 @@ pub fn running() -> Option<String> {
         .collect();
     // Newest first: the game is started after the launcher processes.
     pids.sort_unstable_by(|a, b| b.cmp(a));
-    pids.into_iter().find_map(|pid| {
+    let candidates: Vec<(u32, String)> = pids.into_iter().filter_map(|pid| {
         let dir = Path::new("/proc").join(pid.to_string());
         let env = fs::read(dir.join("environ")).ok()?;
         if !env.split(|b| *b == 0).any(|v| v == ENABLE_ENV) {
@@ -38,8 +41,11 @@ pub fn running() -> Option<String> {
         if !maps.contains(LAYER_LIB) {
             return None;
         }
-        process_name(&dir).filter(|n| !is_helper(n))
-    })
+        process_name(&dir).filter(|n| !is_helper(n)).map(|n| (pid, n))
+    }).collect();
+    let presented = |pid: u32| fs::metadata(format!("/dev/shm/framewarden-{pid}")).and_then(|m| m.modified()).ok();
+    let presenting = candidates.iter().filter_map(|(pid, n)| Some((presented(*pid)?, n))).max_by_key(|(t, _)| *t);
+    presenting.map(|(_, n)| n).or(candidates.first().map(|(_, n)| n)).cloned()
 }
 
 /// Basename of argv[0], which for Proton games is the Windows path of the .exe.
@@ -59,10 +65,10 @@ mod tests {
 
     #[test]
     fn skips_launchers_and_helpers() {
-        for name in ["BmLauncher.exe", "REDlauncher.exe", "xalia.exe", "Launcher.exe"] {
+        for name in ["BmLauncher.exe", "REDlauncher.exe", "xalia.exe", "Launcher.exe", "EOSOverlayRenderer-Win64-Shipping.exe"] {
             assert!(is_helper(name), "{name}");
         }
-        for name in ["witcher3.exe", "BatmanAC.exe", "vkcube"] {
+        for name in ["witcher3.exe", "BatmanAC.exe", "vkcube", "SWGR-Win64-Shipping.exe"] {
             assert!(!is_helper(name), "{name}");
         }
     }
