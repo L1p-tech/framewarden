@@ -32,6 +32,16 @@ cargo test --workspace
 The app installs the layer manifest from `layer/framewarden_layer.json.in` itself; keep
 `libframewarden_layer.so` next to the `framewarden` binary.
 
-## Licensing
+## Usage
 
-MangoHud is MIT licensed. If MangoHud gets bundled in a Steam release, include its license text.
+1. Build both parts (see above) and start the app once: `target/release/framewarden`. It installs the
+   Vulkan layer manifest and, on KDE Plasma, the default hotkeys.
+2. In Steam, set a game's launch options to `FRAMEWARDEN=1 %command%`.
+3. Pick a limit in the app; it applies live while the game runs.
+
+Hotkeys (KDE Plasma, active from the next login): Alt+Shift+L limiter on/off, Alt+Shift+Up/Down ±5 FPS.
+On other desktops bind `framewarden --toggle`, `--fps-up` and `--fps-down` yourself.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
