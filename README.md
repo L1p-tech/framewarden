@@ -23,8 +23,16 @@ A simple, precise frame limiter for Linux with a live frame-time graph.
 
 ## Install
 
-Arch Linux and derivatives (CachyOS, EndeavourOS, Manjaro): the AUR package `framewarden-git`
-(`packaging/aur/PKGBUILD`) installs the app and the layer system-wide, e.g. `yay -S framewarden-git`.
+Arch Linux and derivatives (CachyOS, EndeavourOS, Manjaro): `packaging/aur/PKGBUILD` builds a package that
+installs the app and the layer system-wide:
+
+```
+git clone https://github.com/L1p-tech/framewarden.git
+cd framewarden/packaging/aur
+makepkg -si
+```
+
+It will also be published to the AUR as `framewarden-git`.
 
 ## Build
 
