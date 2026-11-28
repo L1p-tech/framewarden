@@ -1,0 +1,23 @@
+pkgbase = framewarden-git
+	pkgdesc = Frame limiter for Linux games: precise Vulkan-layer limiting with a live frame-time graph
+	pkgver = 0.1.0.r4.gff110f3
+	pkgrel = 1
+	url = https://github.com/L1p-tech/framewarden
+	arch = x86_64
+	license = MIT
+	makedepends = cargo
+	makedepends = git
+	depends = gcc-libs
+	depends = glibc
+	depends = vulkan-icd-loader
+	depends = libxkbcommon
+	depends = wayland
+	depends = libglvnd
+	optdepends = mangohud: optional in-game overlay
+	optdepends = kscreen: refresh rate and VRR detection on KDE Plasma
+	provides = framewarden
+	conflicts = framewarden
+	source = git+https://github.com/L1p-tech/framewarden.git
+	sha256sums = SKIP
+
+pkgname = framewarden-git

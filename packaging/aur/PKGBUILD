@@ -1,7 +1,7 @@
 # Maintainer: L1p-tech <275061468+L1p-tech@users.noreply.github.com>
 pkgname=framewarden-git
 _pkgname=framewarden
-pkgver=0.1.0.r0.g0000000
+pkgver=0.1.0.r4.gff110f3
 pkgrel=1
 pkgdesc="Frame limiter for Linux games: precise Vulkan-layer limiting with a live frame-time graph"
 arch=('x86_64')

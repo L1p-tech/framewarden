@@ -21,6 +21,11 @@ A simple, precise frame limiter for Linux with a live frame-time graph.
 - The layer is 64-bit only so far; 32-bit games are not limited.
 - Built on the developer's system; other distributions need a build in the Steam Runtime SDK (older glibc).
 
+## Install
+
+Arch Linux and derivatives (CachyOS, EndeavourOS, Manjaro): the AUR package `framewarden-git`
+(`packaging/aur/PKGBUILD`) installs the app and the layer system-wide, e.g. `yay -S framewarden-git`.
+
 ## Build
 
 ```
