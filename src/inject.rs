@@ -5,7 +5,8 @@ use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE,
@@ -13,12 +14,15 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx};
 use windows_sys::Win32::System::Threading::{
-    CreateRemoteThread, GetExitCodeThread, IsWow64Process, OpenProcess, PROCESS_CREATE_THREAD, PROCESS_QUERY_INFORMATION,
+    CreateRemoteThread, GetExitCodeThread, GetProcessTimes, IsWow64Process, OpenProcess, PROCESS_CREATE_THREAD,
+    PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 const HOOK_DLL: &str = "framewarden_hook.dll";
+/// A game is left alone for this long after it started.
+const SETTLE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Programs that draw with Direct3D but are not games.
 const NOT_GAMES: &[&str] = &[
@@ -79,6 +83,19 @@ fn modules(pid: u32) -> Option<(Vec<String>, PathBuf)> {
     Some((names, exe))
 }
 
+/// How long a process has been running.
+fn uptime(pid: u32) -> Option<std::time::Duration> {
+    let p = open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    let (mut created, mut exited, mut kernel, mut user) = unsafe { std::mem::zeroed::<(FILETIME, FILETIME, FILETIME, FILETIME)>() };
+    if unsafe { GetProcessTimes(p.0, &mut created, &mut exited, &mut kernel, &mut user) } == 0 {
+        return None;
+    }
+    let mut now = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    unsafe { GetSystemTimeAsFileTime(&mut now) };
+    let ticks = |t: FILETIME| (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64;
+    Some(std::time::Duration::from_nanos(ticks(now).saturating_sub(ticks(created)) * 100))
+}
+
 fn is_32bit(pid: u32) -> bool {
     let Some(p) = open(pid, PROCESS_QUERY_INFORMATION) else { return false };
     let mut wow64 = 0;
@@ -117,6 +134,11 @@ pub fn foreground_game() -> Option<Found> {
         return None;
     }
     if modules.iter().any(|m| m == HOOK_DLL) {
+        return None;
+    }
+    // Games still starting up set up their graphics and overlays; going in
+    // then has crashed games, so wait until they settled.
+    if uptime(pid).is_none_or(|t| t < SETTLE) {
         return None;
     }
     if is_32bit(pid) {

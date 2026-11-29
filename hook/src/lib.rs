@@ -3,10 +3,10 @@
 //! IDXGISwapChain::Present and Present1, on the game's own thread. Pacing and
 //! the frame log are shared with the Vulkan layer (framewarden_pacing).
 //!
-//! To find Present it creates a small hidden Direct3D 11 and 12 swap chain of
-//! its own and redirects the matching entries of their vtables. Vtables are
-//! shared by every swap chain of a class, so the game's swap chains, which
-//! already exist, are covered at once.
+//! To find Present it creates a small hidden swap chain of its own and
+//! redirects the matching entries of its vtable. Vtables are shared by every
+//! swap chain of a class, so the game's swap chains, which already exist, are
+//! covered at once.
 #![cfg(all(windows, target_arch = "x86_64"))]
 
 use std::cell::Cell;
@@ -29,9 +29,10 @@ use windows::Win32::System::LibraryLoader::{
 use windows::Win32::System::Memory::{PAGE_PROTECTION_FLAGS, PAGE_READWRITE, VirtualProtect};
 use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, WINDOW_EX_STYLE, WNDCLASSW, WS_OVERLAPPED,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, MSG, RegisterClassW, TranslateMessage, WINDOW_EX_STYLE,
+    WNDCLASSW, WS_OVERLAPPED,
 };
-use windows::core::{BOOL, HRESULT, Interface, PCWSTR, w};
+use windows::core::{BOOL, HRESULT, IUnknown, Interface, PCWSTR, w};
 
 type Unknown = *mut c_void;
 type Present = unsafe extern "system" fn(Unknown, u32, u32) -> HRESULT;
@@ -61,6 +62,16 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Appends a line to %TEMP%\framewarden-hook.log, for bug reports.
+fn log(what: &str) {
+    use std::io::Write;
+    let path = std::env::temp_dir().join("framewarden-hook.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+        let _ = writeln!(f, "{secs:.3} pid {} {what}", std::process::id());
+    }
+}
+
 #[unsafe(no_mangle)]
 #[allow(non_snake_case)]
 extern "system" fn DllMain(_module: HMODULE, reason: u32, _reserved: *mut c_void) -> BOOL {
@@ -87,8 +98,10 @@ unsafe fn pin() -> bool {
 }
 
 unsafe fn install() {
+    log("loaded");
     unsafe {
         if !pin() {
+            log("could not pin the DLL, not hooking");
             return;
         }
         let Ok(instance) = GetModuleHandleW(None) else { return };
@@ -113,14 +126,30 @@ unsafe fn install() {
         ) else {
             return;
         };
-        hook_d3d11(hwnd);
-        hook_d3d12(hwnd);
-        let _ = DestroyWindow(hwnd);
+        // A Direct3D 12 probe finds the same swap chain class as a Direct3D 11
+        // one; it is used when the game has Direct3D 12 loaded anyway.
+        let probe = if GetModuleHandleW(w!("d3d12.dll")).is_ok() {
+            log("probing Direct3D 12");
+            hook_d3d12(hwnd)
+        } else {
+            log("probing Direct3D 11");
+            hook_d3d11(hwnd)
+        };
+        log("hooks ready");
+        // Overlays such as Steam's may remember the probe's swap chain; it
+        // crashed Hollow Knight when it was released. So the probe and its
+        // window stay alive, and this thread answers the window's messages.
+        let _probe = probe;
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
     }
 }
 
-/// Swap chains of Direct3D 10 and 11 games.
-unsafe fn hook_d3d11(hwnd: HWND) {
+/// Swap chains of Direct3D 10 and 11 games. Returns the probe, to be kept.
+unsafe fn hook_d3d11(hwnd: HWND) -> Option<IUnknown> {
     let desc = DXGI_SWAP_CHAIN_DESC {
         BufferDesc: DXGI_MODE_DESC { Width: 64, Height: 64, Format: DXGI_FORMAT_R8G8B8A8_UNORM, ..Default::default() },
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
@@ -151,19 +180,22 @@ unsafe fn hook_d3d11(hwnd: HWND) {
         && let Some(sc) = swap_chain
     {
         unsafe { hook_swap_chain(sc.as_raw()) };
+        return sc.cast().ok();
     }
+    log(&format!("no Direct3D 11 probe: {created:?}"));
+    None
 }
 
-/// Swap chains of Direct3D 12 games, which DXGI implements separately.
-unsafe fn hook_d3d12(hwnd: HWND) {
+/// Swap chains of Direct3D 12 games. Returns the probe, to be kept.
+unsafe fn hook_d3d12(hwnd: HWND) -> Option<IUnknown> {
     unsafe {
         let mut device: Option<ID3D12Device> = None;
-        if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device).is_err() {
-            return;
+        if let Err(e) = D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device) {
+            log(&format!("no Direct3D 12 probe: {e:?}"));
+            return None;
         }
-        let Some(device) = device else { return };
-        let Ok(queue) = device.CreateCommandQueue::<ID3D12CommandQueue>(&D3D12_COMMAND_QUEUE_DESC::default()) else { return };
-        let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory2>(DXGI_CREATE_FACTORY_FLAGS(0)) else { return };
+        let queue = device?.CreateCommandQueue::<ID3D12CommandQueue>(&D3D12_COMMAND_QUEUE_DESC::default()).ok()?;
+        let factory = CreateDXGIFactory2::<IDXGIFactory2>(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: 64,
             Height: 64,
@@ -174,9 +206,9 @@ unsafe fn hook_d3d12(hwnd: HWND) {
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
             ..Default::default()
         };
-        if let Ok(sc) = factory.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None) {
-            hook_swap_chain(sc.as_raw());
-        }
+        let sc = factory.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).ok()?;
+        hook_swap_chain(sc.as_raw());
+        sc.cast().ok()
     }
 }
 
@@ -219,6 +251,8 @@ fn paced(flags: u32, present: impl FnOnce() -> HRESULT) -> HRESULT {
     if flags & DXGI_PRESENT_TEST != 0 || PRESENTING.get() {
         return present();
     }
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| log("first present"));
     PRESENTING.set(true);
     let result = framewarden_pacing::present(present);
     PRESENTING.set(false);
