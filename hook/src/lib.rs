@@ -68,7 +68,8 @@ fn log(what: &str) {
     let path = std::env::temp_dir().join("framewarden-hook.log");
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
-        let _ = writeln!(f, "{secs:.3} pid {} {what}", std::process::id());
+        let line = format!("{secs:.3} pid {} {what}\n", std::process::id());
+        let _ = f.write_all(line.as_bytes());
     }
 }
 
