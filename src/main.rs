@@ -5,7 +5,7 @@ mod gpu;
 mod install;
 mod live;
 #[cfg(windows)]
-mod proxy;
+mod inject;
 mod session;
 
 use std::collections::BTreeMap;
@@ -21,7 +21,7 @@ use egui_plot::{HLine, Line, Plot, PlotPoints};
 const SAVE_DELAY: Duration = Duration::from_millis(400);
 const KEEP_LOGS: usize = 20;
 /// Linux uses the Vulkan layer with a Steam launch option, MangoHud and KDE
-/// hotkeys; Windows puts a dxgi.dll into each game's folder instead.
+/// hotkeys; on Windows the app loads its hook into the game in front.
 const LINUX: bool = cfg!(unix);
 const ROW_HEIGHT: f32 = 28.0;
 /// Repaint interval while live data comes in (about 60 FPS for a smoothly scrolling graph).
@@ -106,9 +106,11 @@ struct App {
     show_settings: bool,
     game: Option<String>,
     games: BTreeMap<String, u32>,
-    /// Windows: executables that have Framewarden's dxgi.dll, by game name.
+    /// Windows: processes already handled, so each game is looked at once.
     #[cfg_attr(not(windows), allow(dead_code))]
-    installs: BTreeMap<String, PathBuf>,
+    handled: std::collections::HashSet<u32>,
+    /// Windows: why the game in front is not limited (anti-cheat, 32-bit).
+    notice: Option<String>,
     gpu: Option<gpu::Gpu>,
     gpu_reading: Option<gpu::Reading>,
     /// Frame times from the Vulkan layer while a game runs, with their stats.
@@ -136,14 +138,7 @@ impl App {
         session::prune(&paths.log_dir, KEEP_LOGS);
         let mut games = config::load_games(&paths.games_file);
         games.retain(|g, _| !game::is_helper(g));
-        #[cfg(windows)]
-        let installs = proxy::load_installs(&paths.installs_file);
-        #[cfg(not(windows))]
-        let installs = BTreeMap::new();
-        #[cfg(windows)]
-        let install_error = proxy::refresh(&installs).err();
-        #[cfg(not(windows))]
-        let install_error = install::layer().and_then(|()| install::kde_shortcuts()).err();
+        let install_error = if LINUX { install::layer().and_then(|()| install::kde_shortcuts()).err() } else { None };
         let mut app = App {
             paths,
             saved: settings.clone(),
@@ -154,7 +149,8 @@ impl App {
             show_settings: false,
             game: None,
             games,
-            installs,
+            handled: Default::default(),
+            notice: None,
             gpu: gpu::Gpu::detect(),
             gpu_reading: None,
             live: None,
@@ -178,6 +174,8 @@ impl App {
 
     fn scan(&mut self) {
         self.last_scan = Instant::now();
+        #[cfg(windows)]
+        self.hook_foreground_game();
         self.gpu_reading = self.gpu.as_ref().and_then(|g| g.read());
         self.live_file = live::find();
         self.adopt_external_change();
@@ -197,6 +195,27 @@ impl App {
             if let Some(s) = session::load(&path, modified, self.target()) {
                 self.session = Some(s);
             }
+        }
+    }
+
+    /// Loads the hook into the game in front, once per game process, while the
+    /// limiter is on.
+    #[cfg(windows)]
+    fn hook_foreground_game(&mut self) {
+        if !self.settings.enabled {
+            return;
+        }
+        match inject::foreground_game() {
+            Some(inject::Found::Game { pid, name }) if self.handled.insert(pid) => {
+                self.notice = None;
+                if let Err(e) = inject::inject(pid) {
+                    self.error = Some(format!("{name}: {e}"));
+                }
+            }
+            Some(inject::Found::Skipped { pid, name, reason }) if self.handled.insert(pid) => {
+                self.notice = Some(format!("{name}: {reason}"));
+            }
+            _ => {}
         }
     }
 
@@ -310,7 +329,7 @@ impl App {
                         .on_hover_text(if LINUX {
                             "Start a game with the Steam launch option from the settings."
                         } else {
-                            "Add a game in the settings, then start it."
+                            "Start a Direct3D 10, 11 or 12 game; Framewarden finds it when its window is in front."
                         });
                 }
             }
@@ -356,6 +375,9 @@ impl App {
                 )).color(theme::DIM));
             });
         }
+        if let Some(n) = &self.notice {
+            ui.label(RichText::new(n).color(theme::CAUTION));
+        }
         for e in [&self.error, &self.install_error].into_iter().flatten() {
             ui.label(RichText::new(e).color(theme::WARN));
         }
@@ -373,7 +395,7 @@ impl App {
             };
             let Some((frametimes, stats)) = data else {
                 ui.centered_and_justified(|ui| {
-                    let hint = if LINUX { "Start a game with the launch option from the settings." } else { "Add a game in the settings, then start it." };
+                    let hint = if LINUX { "Start a game with the launch option from the settings." } else { "Start a game. Framewarden finds it when its window is in front." };
                     ui.label(RichText::new(hint).color(theme::DIM));
                 });
                 return;
@@ -470,28 +492,11 @@ impl App {
             }
 
             section(ui, "Games");
-            #[cfg(windows)]
-            if ui.button("Add game…").on_hover_text("Pick the game's .exe. Framewarden puts its dxgi.dll next to it.").clicked()
-                && let Some(picked) = rfd::FileDialog::new().add_filter("Game", &["exe"]).pick_file()
-            {
-                match proxy::add(&picked) {
-                    Ok(exe) => {
-                        let name = exe.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-                        self.games.entry(name.clone()).or_insert(s.fps);
-                        self.installs.insert(name, exe);
-                        self.error = proxy::save_installs(&self.installs, &self.paths.installs_file)
-                            .and_then(|()| config::save_games(&self.games, &self.paths.games_file))
-                            .err()
-                            .map(|e| format!("Could not save the game list: {e}"));
-                    }
-                    Err(e) => self.error = Some(e),
-                }
-            }
             if self.games.is_empty() {
                 let hint = if LINUX {
                     "Games you start with the launch option show up here with their FPS."
                 } else {
-                    "Add a game, then start it. Supports 64-bit Direct3D 10, 11 and 12 games."
+                    "Games you play show up here with their FPS. Supports 64-bit Direct3D 10, 11 and 12 games."
                 };
                 ui.label(RichText::new(hint).size(11.0).color(theme::DIM));
             }
@@ -526,27 +531,8 @@ impl App {
                 });
             }
             if let Some(name) = remove {
-                #[cfg(windows)]
-                let removed = match self.installs.get(&name).map(|exe| proxy::remove(exe)) {
-                    Some(Err(e)) => {
-                        self.error = Some(e);
-                        false
-                    }
-                    Some(Ok(())) => {
-                        self.installs.remove(&name);
-                        if let Err(e) = proxy::save_installs(&self.installs, &self.paths.installs_file) {
-                            self.error = Some(format!("Could not save the game list: {e}"));
-                        }
-                        true
-                    }
-                    None => true,
-                };
-                #[cfg(not(windows))]
-                let removed = true;
-                if removed {
-                    self.games.remove(&name);
-                    games_changed = true;
-                }
+                self.games.remove(&name);
+                games_changed = true;
             }
             if games_changed && let Err(e) = config::save_games(&self.games, &self.paths.games_file) {
                 self.error = Some(format!("Could not save per-game FPS: {e}"));
@@ -662,8 +648,9 @@ impl App {
                 "The launch option loads Framewarden's Vulkan layer into the game. Online games with anti-cheat (EAC, BattlEye) \
                  may not allow that. Check the game's rules first; use at your own risk."
             } else {
-                "The dxgi.dll is loaded into the game. Online games with anti-cheat (EAC, BattlEye) may refuse to start \
-                 or ban you. Use it for single-player games only, at your own risk."
+                "Framewarden loads its DLL into the game in front. It stays out of games where it finds anti-cheat \
+                 (EAC, BattlEye, Vanguard and others), but cannot spot every kind. Use it for single-player games, \
+                 at your own risk; online games may ban you."
             }).size(11.0).color(theme::DIM));
         });
     }

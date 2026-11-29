@@ -80,8 +80,6 @@ pub struct Paths {
     pub config_file: PathBuf,
     /// FPS remembered per game, kept apart so updating it never makes MangoHud reload.
     pub games_file: PathBuf,
-    /// Windows: games that have Framewarden's dxgi.dll, see proxy.rs.
-    pub installs_file: PathBuf,
     /// Read live by the Vulkan layer, which does the limiting (see layer/src/lib.rs).
     pub control_file: PathBuf,
     /// Persistent copy of the control file for the layer, used after a reboot
@@ -101,7 +99,6 @@ impl Paths {
         Paths {
             config_file: config_dir.join("MangoHud.conf"),
             games_file: config_dir.join("games.conf"),
-            installs_file: config_dir.join("installs.conf"),
             control_file: crate::live::dir().join("framewarden.control"),
             control_backup: config_dir.join("limit.conf"),
             log_dir: data_dir.join("logs"),
@@ -267,7 +264,6 @@ mod tests {
         let paths = Paths {
             config_file: dir.join("MangoHud.conf"),
             games_file: dir.join("games.conf"),
-            installs_file: dir.join("installs.conf"),
             control_file: dir.join("framewarden.control"),
             control_backup: dir.join("limit.conf"),
             log_dir: dir.join("logs"),

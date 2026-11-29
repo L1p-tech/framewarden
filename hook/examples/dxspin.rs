@@ -1,9 +1,10 @@
-//! Test program for the dxgi.dll, like vkcube for the Vulkan layer: clears a
-//! Direct3D 11 window for a few seconds as fast as it can and prints the frame
-//! times Framewarden logged. Copy framewarden_dxgi.dll next to dxspin.exe as
-//! dxgi.dll first.
+//! Test program for the Windows hook, like vkcube for the Vulkan layer: clears
+//! a Direct3D 11 window for a few seconds as fast as it can and prints the
+//! frame times Framewarden logged. With `load` it loads framewarden_hook.dll
+//! from its own folder after its swap chain exists, like the app does with a
+//! running game; otherwise the running app has to find it.
 //!
-//! dxspin [seconds] [present1]
+//! dxspin [seconds] [present1] [load]
 
 #[cfg(windows)]
 fn main() -> windows::core::Result<()> {
@@ -15,6 +16,7 @@ fn main() -> windows::core::Result<()> {
     use windows::Win32::Graphics::Dxgi::*;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::*;
+    use std::os::windows::ffi::OsStrExt;
     use windows::core::{Interface, w};
 
     extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -23,7 +25,9 @@ fn main() -> windows::core::Result<()> {
 
     let mut args = std::env::args().skip(1);
     let seconds: u64 = args.next().and_then(|a| a.parse().ok()).unwrap_or(4);
-    let use_present1 = args.next().as_deref() == Some("present1");
+    let rest: Vec<String> = args.collect();
+    let use_present1 = rest.iter().any(|a| a == "present1");
+    let load = rest.iter().any(|a| a == "load");
 
     unsafe {
         let instance = GetModuleHandleW(None)?;
@@ -82,6 +86,11 @@ fn main() -> windows::core::Result<()> {
         device.CreateRenderTargetView(&back_buffer, None, Some(&mut target))?;
         let target = target.unwrap();
         let swap_chain1: Option<IDXGISwapChain1> = if use_present1 { Some(swap_chain.cast()?) } else { None };
+        if load {
+            let dll = std::env::current_exe().unwrap().with_file_name("framewarden_hook.dll");
+            let wide: Vec<u16> = dll.as_os_str().encode_wide().chain([0]).collect();
+            windows::Win32::System::LibraryLoader::LoadLibraryW(windows::core::PCWSTR(wide.as_ptr()))?;
+        }
 
         let start = Instant::now();
         let mut frames = 0u64;
@@ -106,7 +115,7 @@ fn main() -> windows::core::Result<()> {
 
     let log = std::env::temp_dir().join(format!("framewarden-{}", std::process::id()));
     let Ok(data) = std::fs::read(&log) else {
-        println!("no Framewarden log at {}: dxgi.dll was not loaded", log.display());
+        println!("no Framewarden log at {}: the hook was not loaded", log.display());
         std::process::exit(1);
     };
     let _ = std::fs::remove_file(&log);
