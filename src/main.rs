@@ -4,6 +4,8 @@ mod game;
 mod gpu;
 mod install;
 mod live;
+#[cfg(windows)]
+mod proxy;
 mod session;
 
 use std::collections::BTreeMap;
@@ -18,6 +20,9 @@ use egui_plot::{HLine, Line, Plot, PlotPoints};
 /// value does not make MangoHud reload on every step.
 const SAVE_DELAY: Duration = Duration::from_millis(400);
 const KEEP_LOGS: usize = 20;
+/// Linux uses the Vulkan layer with a Steam launch option, MangoHud and KDE
+/// hotkeys; Windows puts a dxgi.dll into each game's folder instead.
+const LINUX: bool = cfg!(unix);
 const ROW_HEIGHT: f32 = 28.0;
 /// Repaint interval while live data comes in (about 60 FPS for a smoothly scrolling graph).
 const LIVE_REPAINT: Duration = Duration::from_millis(16);
@@ -101,6 +106,9 @@ struct App {
     show_settings: bool,
     game: Option<String>,
     games: BTreeMap<String, u32>,
+    /// Windows: executables that have Framewarden's dxgi.dll, by game name.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    installs: BTreeMap<String, PathBuf>,
     gpu: Option<gpu::Gpu>,
     gpu_reading: Option<gpu::Reading>,
     /// Frame times from the Vulkan layer while a game runs, with their stats.
@@ -128,6 +136,14 @@ impl App {
         session::prune(&paths.log_dir, KEEP_LOGS);
         let mut games = config::load_games(&paths.games_file);
         games.retain(|g, _| !game::is_helper(g));
+        #[cfg(windows)]
+        let installs = proxy::load_installs(&paths.installs_file);
+        #[cfg(not(windows))]
+        let installs = BTreeMap::new();
+        #[cfg(windows)]
+        let install_error = proxy::refresh(&installs).err();
+        #[cfg(not(windows))]
+        let install_error = install::layer().and_then(|()| install::kde_shortcuts()).err();
         let mut app = App {
             paths,
             saved: settings.clone(),
@@ -138,13 +154,14 @@ impl App {
             show_settings: false,
             game: None,
             games,
+            installs,
             gpu: gpu::Gpu::detect(),
             gpu_reading: None,
             live: None,
             live_file: None,
             last_live: None,
             mangohud_installed: config::mangohud_installed(),
-            install_error: install::layer().and_then(|()| install::kde_shortcuts()).err(),
+            install_error,
             exe: std::env::current_exe().map_or_else(|_| "framewarden".to_owned(), |p| p.display().to_string()),
             live_stats_at: Instant::now(),
             session: None,
@@ -290,7 +307,11 @@ impl App {
                 }
                 (None, _) => {
                     ui.label(RichText::new("No game running").color(theme::DIM))
-                        .on_hover_text("Start a game with the Steam launch option from the settings.");
+                        .on_hover_text(if LINUX {
+                            "Start a game with the Steam launch option from the settings."
+                        } else {
+                            "Add a game in the settings, then start it."
+                        });
                 }
             }
         });
@@ -352,7 +373,8 @@ impl App {
             };
             let Some((frametimes, stats)) = data else {
                 ui.centered_and_justified(|ui| {
-                    ui.label(RichText::new("Start a game with the launch option from the settings.").color(theme::DIM));
+                    let hint = if LINUX { "Start a game with the launch option from the settings." } else { "Add a game in the settings, then start it." };
+                    ui.label(RichText::new(hint).color(theme::DIM));
                 });
                 return;
             };
@@ -437,17 +459,41 @@ impl App {
                     }
                 }
             });
-            ui.checkbox(&mut s.short_queue, "Short render queue")
-                .on_hover_text("For Proton games (DXVK, VKD3D-Proton): the game may prepare only one frame ahead, \
-                                so the limit also holds back input. Cuts lag by up to a few frames; can cost FPS when \
-                                the GPU is fully loaded. Changes the launch option below.");
-            ui.label(RichText::new(
-                "Games with AMD Anti-Lag hand the limit to the driver, which waits right before input is read.",
-            ).size(11.0).color(theme::DIM));
+            if LINUX {
+                ui.checkbox(&mut s.short_queue, "Short render queue")
+                    .on_hover_text("For Proton games (DXVK, VKD3D-Proton): the game may prepare only one frame ahead, \
+                                    so the limit also holds back input. Cuts lag by up to a few frames; can cost FPS when \
+                                    the GPU is fully loaded. Changes the launch option below.");
+                ui.label(RichText::new(
+                    "Games with AMD Anti-Lag hand the limit to the driver, which waits right before input is read.",
+                ).size(11.0).color(theme::DIM));
+            }
 
             section(ui, "Games");
+            #[cfg(windows)]
+            if ui.button("Add game…").on_hover_text("Pick the game's .exe. Framewarden puts its dxgi.dll next to it.").clicked()
+                && let Some(picked) = rfd::FileDialog::new().add_filter("Game", &["exe"]).pick_file()
+            {
+                match proxy::add(&picked) {
+                    Ok(exe) => {
+                        let name = exe.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                        self.games.entry(name.clone()).or_insert(s.fps);
+                        self.installs.insert(name, exe);
+                        self.error = proxy::save_installs(&self.installs, &self.paths.installs_file)
+                            .and_then(|()| config::save_games(&self.games, &self.paths.games_file))
+                            .err()
+                            .map(|e| format!("Could not save the game list: {e}"));
+                    }
+                    Err(e) => self.error = Some(e),
+                }
+            }
             if self.games.is_empty() {
-                ui.label(RichText::new("Games you start with the launch option show up here with their FPS.").size(11.0).color(theme::DIM));
+                let hint = if LINUX {
+                    "Games you start with the launch option show up here with their FPS."
+                } else {
+                    "Add a game, then start it. Supports 64-bit Direct3D 10, 11 and 12 games."
+                };
+                ui.label(RichText::new(hint).size(11.0).color(theme::DIM));
             }
             let mut remove = None;
             let mut games_changed = false;
@@ -480,71 +526,93 @@ impl App {
                 });
             }
             if let Some(name) = remove {
-                self.games.remove(&name);
-                games_changed = true;
+                #[cfg(windows)]
+                let removed = match self.installs.get(&name).map(|exe| proxy::remove(exe)) {
+                    Some(Err(e)) => {
+                        self.error = Some(e);
+                        false
+                    }
+                    Some(Ok(())) => {
+                        self.installs.remove(&name);
+                        if let Err(e) = proxy::save_installs(&self.installs, &self.paths.installs_file) {
+                            self.error = Some(format!("Could not save the game list: {e}"));
+                        }
+                        true
+                    }
+                    None => true,
+                };
+                #[cfg(not(windows))]
+                let removed = true;
+                if removed {
+                    self.games.remove(&name);
+                    games_changed = true;
+                }
             }
             if games_changed && let Err(e) = config::save_games(&self.games, &self.paths.games_file) {
                 self.error = Some(format!("Could not save per-game FPS: {e}"));
             }
 
-            section(ui, "Overlay");
-            ui.horizontal(|ui| {
-                for (val, name) in [(Overlay::Off, "Off"), (Overlay::Compact, "FPS"), (Overlay::Graph, "FPS + graph")] {
-                    if choice(ui, s.overlay == val, name).clicked() {
-                        s.overlay = val;
-                    }
-                }
-            });
-            if s.overlay != Overlay::Off {
-                let (text, color) = if self.mangohud_installed {
-                    ("The overlay comes from MangoHud and changes the launch option below.", theme::DIM)
-                } else {
-                    ("The overlay needs MangoHud, which is not installed.", theme::WARN)
-                };
-                ui.label(RichText::new(text).size(11.0).color(color));
-            }
-
-            section(ui, "Steam launch option");
-            let opt = self.paths.launch_option(s);
-            ui.horizontal(|ui| {
-                let copied = self.copied_at.is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(egui::Button::new(if copied { "Copied" } else { "Copy" }).min_size(Vec2::new(64.0, ROW_HEIGHT))).clicked() {
-                        ui.ctx().copy_text(opt.clone());
-                        self.copied_at = Some(Instant::now());
-                    }
-                    ui.add(egui::TextEdit::singleline(&mut opt.as_str())
-                        .desired_width(ui.available_width())
-                        .font(egui::TextStyle::Monospace));
-                });
-            });
-            if s.overlay != Overlay::Off {
-                ui.label(RichText::new(format!(
-                    "In game: {} record measurement  ·  {} overlay",
-                    config::LOG_HOTKEY, config::OVERLAY_HOTKEY
-                )).size(11.0).color(theme::DIM));
-            }
-
-            section(ui, "Hotkeys");
-            ui.label(RichText::new(
-                "On KDE Plasma these keys are set up automatically and work from the next login; change them in \
-                 System Settings → Keyboard → Shortcuts → Framewarden. On other desktops, bind the commands yourself.",
-            ).size(11.0).color(theme::DIM));
-            for (keys, arg, what) in [
-                ("Alt+Shift+L", "--toggle", "limiter on/off"),
-                ("Alt+Shift+↑", "--fps-up", "+5 FPS"),
-                ("Alt+Shift+↓", "--fps-down", "−5 FPS"),
-            ] {
+            if LINUX {
+                section(ui, "Overlay");
                 ui.horizontal(|ui| {
-                    ui.add_sized([84.0, ROW_HEIGHT], egui::Label::new(RichText::new(keys).size(11.0)));
-                    ui.label(RichText::new(what).size(11.0).color(theme::DIM));
+                    for (val, name) in [(Overlay::Off, "Off"), (Overlay::Compact, "FPS"), (Overlay::Graph, "FPS + graph")] {
+                        if choice(ui, s.overlay == val, name).clicked() {
+                            s.overlay = val;
+                        }
+                    }
+                });
+                if s.overlay != Overlay::Off {
+                    let (text, color) = if self.mangohud_installed {
+                        ("The overlay comes from MangoHud and changes the launch option below.", theme::DIM)
+                    } else {
+                        ("The overlay needs MangoHud, which is not installed.", theme::WARN)
+                    };
+                    ui.label(RichText::new(text).size(11.0).color(color));
+                }
+
+                section(ui, "Steam launch option");
+                let opt = self.paths.launch_option(s);
+                ui.horizontal(|ui| {
+                    let copied = self.copied_at.is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let cmd = format!("{} {arg}", self.exe);
-                        ui.add(egui::TextEdit::singleline(&mut cmd.as_str())
+                        if ui.add(egui::Button::new(if copied { "Copied" } else { "Copy" }).min_size(Vec2::new(64.0, ROW_HEIGHT))).clicked() {
+                            ui.ctx().copy_text(opt.clone());
+                            self.copied_at = Some(Instant::now());
+                        }
+                        ui.add(egui::TextEdit::singleline(&mut opt.as_str())
                             .desired_width(ui.available_width())
                             .font(egui::TextStyle::Monospace));
                     });
                 });
+                if s.overlay != Overlay::Off {
+                    ui.label(RichText::new(format!(
+                        "In game: {} record measurement  ·  {} overlay",
+                        config::LOG_HOTKEY, config::OVERLAY_HOTKEY
+                    )).size(11.0).color(theme::DIM));
+                }
+
+                section(ui, "Hotkeys");
+                ui.label(RichText::new(
+                    "On KDE Plasma these keys are set up automatically and work from the next login; change them in \
+                     System Settings → Keyboard → Shortcuts → Framewarden. On other desktops, bind the commands yourself.",
+                ).size(11.0).color(theme::DIM));
+                for (keys, arg, what) in [
+                    ("Alt+Shift+L", "--toggle", "limiter on/off"),
+                    ("Alt+Shift+↑", "--fps-up", "+5 FPS"),
+                    ("Alt+Shift+↓", "--fps-down", "−5 FPS"),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.add_sized([84.0, ROW_HEIGHT], egui::Label::new(RichText::new(keys).size(11.0)));
+                        ui.label(RichText::new(what).size(11.0).color(theme::DIM));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let cmd = format!("{} {arg}", self.exe);
+                            ui.add(egui::TextEdit::singleline(&mut cmd.as_str())
+                                .desired_width(ui.available_width())
+                                .font(egui::TextStyle::Monospace));
+                        });
+                    });
+                }
+
             }
 
             if let Some(d) = &display {
@@ -590,10 +658,13 @@ impl App {
             ).size(11.0).color(theme::DIM));
 
             section(ui, "Anti-cheat");
-            ui.label(RichText::new(
+            ui.label(RichText::new(if LINUX {
                 "The launch option loads Framewarden's Vulkan layer into the game. Online games with anti-cheat (EAC, BattlEye) \
-                 may not allow that. Check the game's rules first; use at your own risk.",
-            ).size(11.0).color(theme::DIM));
+                 may not allow that. Check the game's rules first; use at your own risk."
+            } else {
+                "The dxgi.dll is loaded into the game. Online games with anti-cheat (EAC, BattlEye) may refuse to start \
+                 or ban you. Use it for single-player games only, at your own risk."
+            }).size(11.0).color(theme::DIM));
         });
     }
 }
@@ -650,7 +721,7 @@ fn run_command(cmd: &str) -> i32 {
     let paths = Paths::new();
     let mut s = config::load(&paths.config_file);
     match cmd {
-        "--install" => {
+        "--install" if LINUX => {
             if let Err(e) = install::layer().and_then(|()| install::kde_shortcuts()) {
                 eprintln!("{e}");
                 return 1;

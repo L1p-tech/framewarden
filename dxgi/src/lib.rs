@@ -105,10 +105,14 @@ fn load_system_dxgi() -> HMODULE {
     unsafe { LoadLibraryW(path.as_ptr()) }
 }
 
+/// Lets the app tell this dxgi.dll apart from other mods' (see src/proxy.rs).
+static MARKER: [u8; 16] = *b"FRAMEWARDEN_DXGI";
+
 #[unsafe(no_mangle)]
 #[allow(non_snake_case)]
 extern "system" fn DllMain(_module: HMODULE, reason: u32, _reserved: *mut c_void) -> BOOL {
     if reason == DLL_PROCESS_ATTACH {
+        std::hint::black_box(&MARKER);
         let system = load_system_dxgi();
         if system.is_null() {
             return 0;
