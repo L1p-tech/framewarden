@@ -1,13 +1,7 @@
-//! Finds the game that currently runs with Framewarden's Vulkan layer.
+//! Finds the game that currently runs with Framewarden's Vulkan layer or
+//! dxgi.dll.
 
-use std::fs;
-use std::path::Path;
-
-/// Only processes that set this get the layer (see the layer manifest).
-const ENABLE_ENV: &[u8] = b"FRAMEWARDEN=1";
-/// The layer is loaded only into processes that use Vulkan, which skips the
-/// launcher shells, Proton and wine helpers that inherit the variable.
-const LAYER_LIB: &str = "libframewarden_layer.so";
+use crate::live;
 
 /// Launchers, overlays and Proton helpers that use Vulkan for their own
 /// windows. They get the layer too, but the limit belongs to the game.
@@ -21,9 +15,18 @@ pub fn is_helper(name: &str) -> bool {
 
 /// Name of the running process that has Framewarden's layer loaded, i.e. the
 /// game the limit currently applies to. A process that presents frames has a
-/// live file from the layer; the one that presented last wins over helpers
-/// that only load Vulkan, such as store overlays.
+/// live log; the one that presented last wins over helpers that only load
+/// Vulkan, such as store overlays.
+#[cfg(unix)]
 pub fn running() -> Option<String> {
+    use std::fs;
+    use std::path::Path;
+    /// Only processes that set this get the layer (see the layer manifest).
+    const ENABLE_ENV: &[u8] = b"FRAMEWARDEN=1";
+    /// The layer is loaded only into processes that use Vulkan, which skips
+    /// the launcher shells, Proton and wine helpers that inherit the variable.
+    const LAYER_LIB: &str = "libframewarden_layer.so";
+
     let mut pids: Vec<u32> = fs::read_dir("/proc")
         .ok()?
         .flatten()
@@ -31,32 +34,71 @@ pub fn running() -> Option<String> {
         .collect();
     // Newest first: the game is started after the launcher processes.
     pids.sort_unstable_by(|a, b| b.cmp(a));
-    let candidates: Vec<(u32, String)> = pids.into_iter().filter_map(|pid| {
-        let dir = Path::new("/proc").join(pid.to_string());
-        let env = fs::read(dir.join("environ")).ok()?;
-        if !env.split(|b| *b == 0).any(|v| v == ENABLE_ENV) {
-            return None;
-        }
-        let maps = fs::read_to_string(dir.join("maps")).ok()?;
-        if !maps.contains(LAYER_LIB) {
-            return None;
-        }
-        process_name(&dir).filter(|n| !is_helper(n)).map(|n| (pid, n))
-    }).collect();
-    let presented = |pid: u32| fs::metadata(format!("/dev/shm/framewarden-{pid}")).and_then(|m| m.modified()).ok();
+    let candidates: Vec<(u32, String)> = pids
+        .into_iter()
+        .filter_map(|pid| {
+            let dir = Path::new("/proc").join(pid.to_string());
+            let env = fs::read(dir.join("environ")).ok()?;
+            if !env.split(|b| *b == 0).any(|v| v == ENABLE_ENV) {
+                return None;
+            }
+            let maps = fs::read_to_string(dir.join("maps")).ok()?;
+            if !maps.contains(LAYER_LIB) {
+                return None;
+            }
+            process_name(&dir).filter(|n| !is_helper(n)).map(|n| (pid, n))
+        })
+        .collect();
+    let presented = |pid: u32| live::last_frame(&live::dir().join(format!("framewarden-{pid}")));
     let presenting = candidates.iter().filter_map(|(pid, n)| Some((presented(*pid)?, n))).max_by_key(|(t, _)| *t);
     presenting.map(|(_, n)| n).or(candidates.first().map(|(_, n)| n)).cloned()
 }
 
 /// Basename of argv[0], which for Proton games is the Windows path of the .exe.
-fn process_name(dir: &Path) -> Option<String> {
-    let cmdline = fs::read(dir.join("cmdline")).ok()?;
+#[cfg(unix)]
+fn process_name(dir: &std::path::Path) -> Option<String> {
+    let cmdline = std::fs::read(dir.join("cmdline")).ok()?;
     let arg0 = String::from_utf8_lossy(cmdline.split(|b| *b == 0).next().unwrap_or_default()).into_owned();
     let name = arg0.rsplit(['/', '\\']).next().unwrap_or_default().trim();
     if !name.is_empty() {
         return Some(name.to_owned());
     }
-    fs::read_to_string(dir.join("comm")).ok().map(|c| c.trim().to_owned())
+    std::fs::read_to_string(dir.join("comm")).ok().map(|c| c.trim().to_owned())
+}
+
+/// On Windows only games with Framewarden's dxgi.dll log frames, so the game
+/// is the process whose log changed last.
+#[cfg(windows)]
+pub fn running() -> Option<String> {
+    live::presenting()
+        .into_iter()
+        .filter_map(|(t, path)| Some((t, process_name(live::pid(&path)?)?)))
+        .filter(|(_, name)| !is_helper(name))
+        .max_by_key(|(t, _)| *t)
+        .map(|(_, name)| name)
+}
+
+/// File name of a process's executable.
+#[cfg(windows)]
+fn process_name(pid: u32) -> Option<String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    let ok = unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let ok = QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(process);
+        ok
+    };
+    if ok == 0 {
+        return None;
+    }
+    let path = String::from_utf16_lossy(&buf[..len as usize]);
+    path.rsplit('\\').next().map(str::to_owned)
 }
 
 #[cfg(test)]

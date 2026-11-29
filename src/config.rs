@@ -99,7 +99,7 @@ impl Paths {
         Paths {
             config_file: config_dir.join("MangoHud.conf"),
             games_file: config_dir.join("games.conf"),
-            control_file: PathBuf::from("/dev/shm/framewarden.control"),
+            control_file: crate::live::dir().join("framewarden.control"),
             control_backup: config_dir.join("limit.conf"),
             log_dir: data_dir.join("logs"),
         }

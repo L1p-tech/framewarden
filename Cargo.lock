@@ -1201,10 +1201,18 @@ dependencies = [
  "eframe",
  "egui_plot",
  "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "framewarden_layer"
+version = "0.2.0"
+dependencies = [
+ "framewarden_pacing",
+]
+
+[[package]]
+name = "framewarden_pacing"
 version = "0.2.0"
 
 [[package]]

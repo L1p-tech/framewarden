@@ -1,0 +1,256 @@
+//! Frame pacing shared by Framewarden's Vulkan layer and its Windows dxgi.dll:
+//! the limiter, the control file it follows and the frame log the app reads.
+//!
+//! Control file, written by the app and re-read a few times per second so
+//! changes apply in the running game. Linux: /dev/shm/framewarden.control,
+//! Windows: %TEMP%\framewarden.control. When it is missing (after a reboot
+//! empties /dev/shm), the app's persistent copy framewarden/limit.conf in the
+//! config directory is used instead:
+//!   enabled=1
+//!   fps=90
+//!   method=late    (late: wait after present, lowest latency;
+//!                   early: wait before present, most even frame times)
+//!
+//! Frame log framewarden-<pid> next to the control file, little endian:
+//!   0..4   magic "FWL2"
+//!   4..8   u32 number of ring slots
+//!   8..16  u64 frames written so far
+//!   16..24 u64 time of the last frame, milliseconds since the Unix epoch
+//!   24..   ring of u32 frame intervals in nanoseconds, slot = frame % slots
+
+use std::fs::{self, File};
+use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const CONTROL_POLL: Duration = Duration::from_millis(250);
+/// The last part of every wait is spun instead of slept, because the kernel
+/// can wake a sleeping thread late by tens of microseconds.
+const SPIN: Duration = Duration::from_micros(600);
+/// A driver-side limiter (AMD Anti-Lag) counts as in charge while the game
+/// called it this recently.
+const DRIVER_HOLD: Duration = Duration::from_secs(1);
+
+pub const MAGIC: &[u8; 4] = b"FWL2";
+pub const SLOTS: u32 = 2048;
+pub const HEADER_LEN: u64 = 24;
+
+static LIMITER: Mutex<Limiter> = Mutex::new(Limiter::new());
+static RECORDER: LazyLock<Mutex<Option<Recorder>>> = LazyLock::new(|| Mutex::new(Recorder::open()));
+
+/// A panic must never cross into the game, so poisoned locks are used as they are.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Where the control file and the frame logs live.
+fn shared_dir() -> PathBuf {
+    if cfg!(windows) { std::env::temp_dir() } else { PathBuf::from("/dev/shm") }
+}
+
+fn control_backup() -> Option<PathBuf> {
+    let config = if cfg!(windows) {
+        std::env::var_os("APPDATA").map(PathBuf::from)
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+    }?;
+    Some(config.join("framewarden").join("limit.conf"))
+}
+
+fn unix_millis() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+#[cfg(unix)]
+fn write_at(file: &File, data: &[u8], offset: u64) {
+    use std::os::unix::fs::FileExt;
+    let _ = file.write_at(data, offset);
+}
+
+#[cfg(windows)]
+fn write_at(file: &File, data: &[u8], offset: u64) {
+    use std::os::windows::fs::FileExt;
+    let _ = file.seek_write(data, offset);
+}
+
+struct Recorder {
+    file: File,
+    last: Option<Instant>,
+    frames: u64,
+}
+
+impl Recorder {
+    fn open() -> Option<Recorder> {
+        let file = File::create(shared_dir().join(format!("framewarden-{}", std::process::id()))).ok()?;
+        file.set_len(HEADER_LEN + SLOTS as u64 * 4).ok()?;
+        let mut header = [0u8; 8];
+        header[..4].copy_from_slice(MAGIC);
+        header[4..8].copy_from_slice(&SLOTS.to_le_bytes());
+        write_at(&file, &header, 0);
+        Some(Recorder { file, last: None, frames: 0 })
+    }
+
+    fn frame(&mut self) {
+        let now = Instant::now();
+        let Some(last) = self.last.replace(now) else { return };
+        let nanos = u32::try_from((now - last).as_nanos()).unwrap_or(u32::MAX);
+        let slot = self.frames % SLOTS as u64;
+        write_at(&self.file, &nanos.to_le_bytes(), HEADER_LEN + slot * 4);
+        self.frames += 1;
+        let mut counters = [0u8; 16];
+        counters[..8].copy_from_slice(&self.frames.to_le_bytes());
+        counters[8..].copy_from_slice(&unix_millis().to_le_bytes());
+        write_at(&self.file, &counters, 8);
+    }
+}
+
+pub struct Limiter {
+    fps: Option<u32>,
+    interval: Option<Duration>,
+    early: bool,
+    checked: Option<Instant>,
+    deadline: Option<Instant>,
+    driver_at: Option<Instant>,
+}
+
+impl Limiter {
+    const fn new() -> Limiter {
+        Limiter { fps: None, interval: None, early: false, checked: None, deadline: None, driver_at: None }
+    }
+
+    fn refresh(&mut self) {
+        if self.checked.is_some_and(|t| t.elapsed() < CONTROL_POLL) {
+            return;
+        }
+        self.checked = Some(Instant::now());
+        let control = fs::read_to_string(shared_dir().join("framewarden.control"))
+            .or_else(|e| control_backup().map_or(Err(e), fs::read_to_string))
+            .unwrap_or_default();
+        self.apply(&control);
+    }
+
+    fn apply(&mut self, control: &str) {
+        let (mut enabled, mut fps, mut early) = (false, 0.0_f64, false);
+        for line in control.lines() {
+            match line.split_once('=').map(|(k, v)| (k.trim(), v.trim())) {
+                Some(("enabled", v)) => enabled = v == "1",
+                Some(("fps", v)) => fps = v.parse().unwrap_or(0.0),
+                Some(("method", v)) => early = v == "early",
+                _ => {}
+            }
+        }
+        self.fps = (enabled && fps >= 1.0).then(|| fps.round() as u32);
+        self.interval = self.fps.map(|_| Duration::from_secs_f64(1.0 / fps));
+        self.early = early;
+    }
+
+    /// Next deadline: one interval after the previous one. A frame that came
+    /// in late starts a new schedule instead of rushing the next frames.
+    fn next_deadline(&mut self, now: Instant) -> Option<Instant> {
+        let Some(interval) = self.interval else {
+            self.deadline = None;
+            return None;
+        };
+        let deadline = match self.deadline {
+            Some(prev) if prev + interval >= now => prev + interval,
+            _ => now,
+        };
+        self.deadline = Some(deadline);
+        Some(deadline)
+    }
+
+    fn wait(&mut self) {
+        let Some(deadline) = self.next_deadline(Instant::now()) else { return };
+        if let Some(sleep) = deadline.saturating_duration_since(Instant::now()).checked_sub(SPIN) {
+            thread::sleep(sleep);
+        }
+        while Instant::now() < deadline {
+            std::hint::spin_loop();
+        }
+    }
+
+    fn driver_limits(&self) -> bool {
+        self.driver_at.is_some_and(|t| t.elapsed() < DRIVER_HOLD)
+    }
+}
+
+/// Runs one present of the game: waits before or after it as configured, and
+/// logs the frame for the app's live graph.
+pub fn present<R>(present: impl FnOnce() -> R) -> R {
+    let (early, own_limit) = {
+        let mut limiter = lock(&LIMITER);
+        limiter.refresh();
+        let own_limit = !limiter.driver_limits();
+        if limiter.early && own_limit {
+            limiter.wait();
+        }
+        (limiter.early, own_limit)
+    };
+    if let Some(recorder) = lock(&RECORDER).as_mut() {
+        recorder.frame();
+    }
+    let result = present();
+    if !early && own_limit {
+        lock(&LIMITER).wait();
+    }
+    result
+}
+
+/// Called when the game hands its frame rate to a driver-side limiter (AMD
+/// Anti-Lag). Returns the limit the driver should hold, given the game's own
+/// (0 = none), and pauses the own waiting while the driver limits.
+pub fn hand_to_driver(game_fps: u32) -> Option<u32> {
+    let mut limiter = lock(&LIMITER);
+    limiter.refresh();
+    let fps = limiter.fps?;
+    limiter.driver_at = Some(Instant::now());
+    limiter.deadline = None;
+    Some(if game_fps == 0 { fps } else { fps.min(game_fps) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_control_file() {
+        let mut l = Limiter::new();
+        l.apply("enabled=1\nfps=90\nmethod=early\n");
+        assert_eq!(l.fps, Some(90));
+        assert!(l.early);
+        assert_eq!(l.interval, Some(Duration::from_secs_f64(1.0 / 90.0)));
+        l.apply("enabled=0\nfps=90\nmethod=late\n");
+        assert_eq!((l.fps, l.interval, l.early), (None, None, false));
+        l.apply("garbage");
+        assert_eq!(l.fps, None);
+    }
+
+    #[test]
+    fn deadlines_follow_the_interval_and_restart_after_a_late_frame() {
+        let mut l = Limiter::new();
+        l.apply("enabled=1\nfps=100\n");
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        assert_eq!(l.next_deadline(t0), Some(t0));
+        assert_eq!(l.next_deadline(t0 + ms(3)), Some(t0 + ms(10)));
+        assert_eq!(l.next_deadline(t0 + ms(12)), Some(t0 + ms(20)));
+        assert_eq!(l.next_deadline(t0 + ms(35)), Some(t0 + ms(35)));
+        l.apply("enabled=0\n");
+        assert_eq!(l.next_deadline(t0 + ms(40)), None);
+        assert_eq!(l.deadline, None);
+    }
+
+    #[test]
+    fn driver_gets_the_lower_limit() {
+        let mut l = Limiter::new();
+        l.apply("enabled=1\nfps=90\n");
+        l.checked = Some(Instant::now());
+        *lock(&LIMITER) = l;
+        assert_eq!(hand_to_driver(0), Some(90));
+        assert_eq!(hand_to_driver(60), Some(60));
+        assert!(lock(&LIMITER).driver_limits());
+    }
+}
