@@ -7,10 +7,8 @@ license = "MIT"
 [lib]
 crate-type = ["cdylib"]
 
-[dependencies]
-framewarden_pacing = { path = "../pacing" }
-
 [target.'cfg(windows)'.dependencies]
+framewarden_pacing = { path = "../pacing" }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
