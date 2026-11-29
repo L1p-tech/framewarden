@@ -1,6 +1,6 @@
 [package]
 name = "framewarden"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 description = "Frame limiter for games on Linux and Windows with a live frame-time graph"

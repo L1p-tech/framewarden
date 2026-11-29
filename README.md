@@ -4,12 +4,12 @@
 
 # Framewarden
 
-**A simple, precise frame limiter for Linux games, with a live frame-time graph.**
+**A simple, precise frame limiter for games on Linux and Windows, with a live frame-time graph.**
 
 [![Release](https://img.shields.io/github/v/release/L1p-tech/framewarden)](https://github.com/L1p-tech/framewarden/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-![Platform: Linux](https://img.shields.io/badge/platform-Linux-informational)
-![Vulkan · DXVK · VKD3D](https://img.shields.io/badge/API-Vulkan%20%C2%B7%20DXVK%20%C2%B7%20VKD3D-red)
+![Platform: Linux · Windows](https://img.shields.io/badge/platform-Linux%20%C2%B7%20Windows-informational)
+![Vulkan · DXVK · VKD3D · Direct3D 11/12](https://img.shields.io/badge/API-Vulkan%20%C2%B7%20DXVK%20%C2%B7%20VKD3D%20%C2%B7%20D3D11%2F12-red)
 
 [Install](#install) · [Usage](#usage) · [How it works](#how-it-works) · [Build](#build-from-source)
 
@@ -19,7 +19,7 @@
 
 ## Features
 
-- **Even frame times.** Its own Vulkan layer paces every frame, accurate to the microsecond.
+- **Even frame times.** Its own Vulkan layer (Linux) or Direct3D hook (Windows) paces every frame, accurate to the microsecond.
 - **Live graph.** Shows frame times while you play, with average, 1% low, jitter and a verdict: *Smooth*, *Minor stutters* or *Stutters*.
 - **Per-game limits.** Remembers the FPS for each game and switches automatically.
 - **Changes apply live.** Raise or lower the limit while the game runs, no restart needed.
@@ -27,9 +27,10 @@
 - **Less input lag in Proton games.** *Short render queue* stops DXVK and VKD3D-Proton from preparing frames ahead. Games with AMD Anti-Lag hand the limit to the driver, which waits right before input is read.
 - **Game list.** Change or remove the FPS remembered for each game in the settings.
 - **Hotkeys.** Toggle the limiter or change the FPS from inside the game.
+- **Windows: finds the game by itself.** No setup per game: Framewarden limits the Direct3D 11 or 12 game in front and shows an FPS overlay over it. It stays out of games with anti-cheat.
 - **GPU readout.** Shows power draw and temperature (AMD).
-- **64- and 32-bit games.** Includes a layer for each.
-- **Optional MangoHud overlay.** Turn it on in the settings if you want it.
+- **64- and 32-bit games.** Includes a layer for each (Linux).
+- **Optional overlay.** MangoHud on Linux, a built-in FPS overlay on Windows.
 
 ## Install
 
@@ -57,7 +58,17 @@ makepkg -si
 
 This installs the app and the layer system-wide. `lib32-framewarden-git` adds the layer for 32-bit games. Framewarden will also be on the AUR as `framewarden-git`.
 
+### Windows 10 and 11
+
+Download `framewarden-<version>-windows-x64-setup.exe` from the [latest release](https://github.com/L1p-tech/framewarden/releases/latest) and run it. It installs for the current user only and needs no admin rights. By default Framewarden starts minimized when you sign in, so it is ready whenever a game starts. Remove it in *Settings → Apps*. Your settings are kept.
+
+If you prefer no installer, `framewarden-<version>-windows-x64.zip` holds the same two files. Keep `framewarden_hook.dll` next to `framewarden.exe`.
+
+> Windows may warn about an unknown publisher, because the files are not code-signed. Choose *More info → Run anyway*.
+
 ## Usage
+
+### Linux
 
 1. **Start Framewarden once** from the app menu. This also sets up the Vulkan layer and, on KDE Plasma, the hotkeys.
 2. **Add the launch option in Steam.** Go to the game's *Properties → Launch Options* and enter:
@@ -68,6 +79,14 @@ This installs the app and the layer system-wide. `lib32-framewarden-git` adds th
 
 The app shows the exact launch option to copy, including the MangoHud part if the overlay is on.
 
+### Windows
+
+1. **Keep Framewarden running**, minimized is fine.
+2. **Start the game.** About 10 seconds after its window comes to the front, Framewarden loads its hook into it and the limit applies. Nothing needs to be set up per game.
+3. **Pick a limit** in the app or with the hotkeys. The FPS overlay shows over the game in borderless or windowed mode, not in exclusive fullscreen.
+
+Games where Framewarden finds anti-cheat (EAC, BattlEye, Vanguard and others) are left alone, and the app tells you why. 32-bit games are not supported on Windows yet.
+
 ### Hotkeys
 
 | Shortcut | Action |
@@ -76,7 +95,7 @@ The app shows the exact launch option to copy, including the MangoHud part if th
 | <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>↑</kbd> | Raise the limit by 5 FPS |
 | <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>↓</kbd> | Lower the limit by 5 FPS |
 
-On KDE Plasma these are set up for you and work from your next login. On other desktops, bind these commands yourself:
+On Windows they work in every game while Framewarden runs. On KDE Plasma they are set up for you and work from your next login. On other Linux desktops, bind these commands yourself:
 
 ```sh
 framewarden --toggle
@@ -87,18 +106,21 @@ framewarden --fps-down
 ### Tips
 
 - **Frame generation:** the limit counts generated frames too. With Lossless Scaling (LSFG), set the limit to 50–60 FPS, because LSFG multiplies it afterwards.
-- **Anti-cheat:** the launch option loads a Vulkan layer into the game. Online games with anti-cheat (EAC, BattlEye) may not allow that. Check the game's rules first; use at your own risk.
+- **Anti-cheat:** Framewarden loads code into the game: the Vulkan layer on Linux, the hook DLL on Windows. Online games with anti-cheat (EAC, BattlEye) may not allow that and may ban you. It is meant for single-player games. Check the game's rules first; use at your own risk.
 
 ## Compatibility
 
 | | Status |
 | --- | --- |
-| Vulkan, DXVK and VKD3D-Proton games | ✅ Supported |
-| 32-bit games | ✅ Supported (separate layer) |
-| KDE Plasma 6, AMD GPUs | ✅ Tested |
-| GNOME, other desktops | ⚠️ Works, hotkeys need manual setup |
-| NVIDIA, Steam Deck, Flatpak Steam | ❔ Untested |
-| Native OpenGL games | ❌ Not limited |
+| Linux: Vulkan, DXVK and VKD3D-Proton games | ✅ Supported |
+| Linux: 32-bit games | ✅ Supported (separate layer) |
+| Linux: KDE Plasma 6, AMD GPUs | ✅ Tested |
+| Linux: GNOME, other desktops | ⚠️ Works, hotkeys need manual setup |
+| Linux: NVIDIA, Steam Deck, Flatpak Steam | ❔ Untested |
+| Windows 11: Direct3D 11 games, AMD GPUs | ✅ Tested |
+| Windows: Direct3D 12 and 10 games, NVIDIA | ❔ Untested |
+| Windows: 32-bit games, Vulkan and OpenGL games | ❌ Not limited yet |
+| Native OpenGL games on Linux | ❌ Not limited |
 
 ## How it works
 
@@ -115,6 +137,8 @@ flowchart LR
 - **The layer only turns on** for games started with `FRAMEWARDEN=1`. Everything else runs untouched.
 - **Settings** are stored in `~/.config/framewarden`. MangoHud logs, if you use the overlay, go to `~/.local/share/framewarden/logs`.
 
+On Windows the same pacing code (`pacing/`) runs in a hook DLL (`hook/`). The app watches the window in front. When a 64-bit Direct3D game has been there for 10 seconds and shows no sign of anti-cheat, the app loads `framewarden_hook.dll` into it. The hook wraps the swap chain's `Present` and `Present1` and waits there, just like the layer. The control file and the frame logs live in `%TEMP%`, settings in `%APPDATA%\framewarden`.
+
 ## Build from source
 
 ```sh
@@ -125,6 +149,8 @@ cargo test --workspace
 ```
 
 Keep `libframewarden_layer.so` next to the `framewarden` binary. The app installs the layer manifest itself on start. It also finds the 32-bit layer in `lib32/` next to the binary or in the i686 target directory.
+
+**Windows:** with Rust and the Visual Studio Build Tools (MSVC), `cargo build --release --workspace` builds `framewarden.exe` and `framewarden_hook.dll`. `packaging/windows/framewarden.iss` builds the installer with Inno Setup 6.
 
 **Portable archive:** `packaging/portable/build.sh` builds a release archive inside the Steam Runtime "sniper" SDK (needs Docker), so it runs on older distributions. The output goes to `dist/`.
 

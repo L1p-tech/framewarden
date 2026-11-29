@@ -1195,7 +1195,7 @@ dependencies = [
 
 [[package]]
 name = "framewarden"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dirs",
  "eframe",
@@ -1206,7 +1206,7 @@ dependencies = [
 
 [[package]]
 name = "framewarden_hook"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "framewarden_pacing",
  "windows",
@@ -1214,14 +1214,14 @@ dependencies = [
 
 [[package]]
 name = "framewarden_layer"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "framewarden_pacing",
 ]
 
 [[package]]
 name = "framewarden_pacing"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "futures-core"
