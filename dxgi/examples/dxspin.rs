@@ -1,6 +1,7 @@
 //! Test program for the dxgi.dll, like vkcube for the Vulkan layer: clears a
 //! Direct3D 11 window for a few seconds as fast as it can and prints the frame
-//! times Framewarden logged. Copy dxgi.dll next to dxspin.exe first.
+//! times Framewarden logged. Copy framewarden_dxgi.dll next to dxspin.exe as
+//! dxgi.dll first.
 //!
 //! dxspin [seconds] [present1]
 

@@ -5,14 +5,18 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Name of the DLL in the game's folder, where the game loads it instead of
+/// the system one.
 const DLL: &str = "dxgi.dll";
+/// Name next to framewarden.exe: as dxgi.dll the app itself would load it.
+const BUNDLED: &str = "framewarden_dxgi.dll";
 /// Built into Framewarden's dxgi.dll, so another mod's dxgi.dll is never
 /// replaced or deleted.
 const MARKER: &[u8] = b"FRAMEWARDEN_DXGI";
 
 fn bundled() -> Result<PathBuf, String> {
-    let dll = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name(DLL);
-    if dll.is_file() { Ok(dll) } else { Err(format!("{DLL} is missing next to framewarden.exe. Reinstall Framewarden.")) }
+    let dll = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name(BUNDLED);
+    if dll.is_file() { Ok(dll) } else { Err(format!("{BUNDLED} is missing next to framewarden.exe. Reinstall Framewarden.")) }
 }
 
 fn is_ours(dll: &Path) -> bool {

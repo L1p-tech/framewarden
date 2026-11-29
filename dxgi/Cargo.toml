@@ -5,7 +5,7 @@ edition = "2024"
 license = "MIT"
 
 [lib]
-name = "dxgi"
+name = "framewarden_dxgi"
 crate-type = ["cdylib"]
 
 [dependencies]
