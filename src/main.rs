@@ -129,6 +129,8 @@ struct App {
     live_stats_at: Instant,
     session: Option<session::Session>,
     last_scan: Instant,
+    /// Started with --minimized: minimize the window once it exists.
+    minimize: bool,
     display: Option<display::Display>,
 }
 
@@ -167,6 +169,7 @@ impl App {
             live_stats_at: Instant::now(),
             session: None,
             last_scan: Instant::now() - Duration::from_secs(10),
+            minimize: false,
             display: display::detect(),
         };
         app.scan();
@@ -659,6 +662,9 @@ impl eframe::App for App {
     /// Also runs while the window is minimized, so the per-game FPS and the
     /// settings keep following the game.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if std::mem::take(&mut self.minimize) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
         if self.last_scan.elapsed() >= Duration::from_secs(1) {
             self.scan();
         }
@@ -759,9 +765,8 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native("Framewarden", options, Box::new(move |cc| {
-        if minimized {
-            cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-        }
-        Ok(Box::new(App::new(&cc.egui_ctx)))
+        let mut app = App::new(&cc.egui_ctx);
+        app.minimize = minimized;
+        Ok(Box::new(app))
     }))
 }
