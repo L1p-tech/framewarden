@@ -1,10 +1,10 @@
 //! Windows: a background thread that keeps working while the window is
-//! minimized. It loads the hook into the game in front (see inject.rs) and
-//! draws the in-game FPS overlay: a small always-on-top window over the game
-//! that ignores the mouse and shows only while the game is in front.
+//! minimized. It follows the saved settings, loads the hook into the game in
+//! front (see inject.rs), handles the global hotkeys and draws the in-game FPS
+//! overlay: a small always-on-top window over the game that ignores the mouse
+//! and shows only while the game is in front.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,14 +15,15 @@ use windows_sys::Win32::Graphics::Gdi::{
     SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, VK_DOWN, VK_UP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
     HWND_TOPMOST, LWA_ALPHA, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, TranslateMessage, WM_PAINT, WNDCLASSW,
+    SWP_NOACTIVATE, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, TranslateMessage, WM_HOTKEY, WM_PAINT, WNDCLASSW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use crate::config::Overlay;
+use crate::config::{self, Overlay, Paths};
 use crate::{inject, live};
 
 const TICK: Duration = Duration::from_millis(100);
@@ -33,24 +34,16 @@ const AVERAGE_MS: f64 = 500.0;
 /// Length of the overlay's graph.
 const GRAPH_MS: f64 = 2000.0;
 
+/// Global hotkeys: id, virtual key with Alt+Shift, and the command they run.
+pub const HOTKEYS: [(i32, u32, &str); 3] =
+    [(1, b'L' as u32, "--toggle"), (2, VK_UP as u32, "--fps-up"), (3, VK_DOWN as u32, "--fps-down")];
+
 /// What the window and the thread share.
 #[derive(Default)]
 pub struct Shared {
-    pub enabled: AtomicBool,
-    /// The limit while the limiter is on, else 0; drawn as a guide in the graph.
-    pub target_fps: AtomicU32,
-    pub overlay: AtomicU8,
     /// Why the game in front is not limited (anti-cheat, 32-bit).
     pub notice: Mutex<Option<String>>,
     pub error: Mutex<Option<String>>,
-}
-
-pub fn overlay_code(o: Overlay) -> u8 {
-    match o {
-        Overlay::Off => 0,
-        Overlay::Compact => 1,
-        Overlay::Graph => 2,
-    }
 }
 
 pub fn start() -> Arc<Shared> {
@@ -61,13 +54,31 @@ pub fn start() -> Arc<Shared> {
 }
 
 fn run(shared: &Shared) {
+    let paths = Paths::new();
     let overlay = unsafe { create_overlay() };
+    let taken: Vec<&str> = HOTKEYS
+        .iter()
+        .filter(|(id, key, _)| unsafe { RegisterHotKey(std::ptr::null_mut(), *id, MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, *key) } == 0)
+        .map(|(_, _, cmd)| *cmd)
+        .collect();
+    if !taken.is_empty() {
+        *shared.error.lock().unwrap() =
+            Some(format!("Another program already uses the hotkeys for {}.", taken.join(", ")));
+    }
+    let mut settings = config::load(&paths.config_file);
     let mut handled = HashSet::new();
     let mut hooked_at = Instant::now() - HOOK_INTERVAL;
     let mut drawn_at = Instant::now() - OVERLAY_INTERVAL;
     loop {
         let mut msg: MSG = unsafe { std::mem::zeroed() };
         while unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
+            if msg.message == WM_HOTKEY {
+                if let Some((_, _, cmd)) = HOTKEYS.iter().find(|(id, _, _)| *id as usize == msg.wParam) {
+                    crate::run_command(cmd);
+                    settings = config::load(&paths.config_file);
+                }
+                continue;
+            }
             unsafe {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -75,14 +86,19 @@ fn run(shared: &Shared) {
         }
         if hooked_at.elapsed() >= HOOK_INTERVAL {
             hooked_at = Instant::now();
-            if shared.enabled.load(Ordering::Relaxed) {
+            settings = config::load(&paths.config_file);
+            if settings.enabled {
                 hook_foreground_game(shared, &mut handled);
             }
         }
         if drawn_at.elapsed() >= OVERLAY_INTERVAL && !overlay.is_null() {
             drawn_at = Instant::now();
-            let target = shared.target_fps.load(Ordering::Relaxed);
-            unsafe { update_overlay(overlay, shared.overlay.load(Ordering::Relaxed), (target > 0).then(|| 1000.0 / target as f64)) };
+            let mode = match settings.overlay {
+                Overlay::Off => 0,
+                Overlay::Compact => 1,
+                Overlay::Graph => 2,
+            };
+            unsafe { update_overlay(overlay, mode, settings.enabled.then(|| 1000.0 / settings.fps as f64)) };
         }
         std::thread::sleep(TICK);
     }

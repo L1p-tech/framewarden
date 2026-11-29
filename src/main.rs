@@ -201,15 +201,9 @@ impl App {
         }
     }
 
-    /// Hands the current settings to the background thread and picks up what
-    /// it found.
+    /// Picks up what the background thread found.
     #[cfg(windows)]
     fn sync_agent(&mut self) {
-        use std::sync::atomic::Ordering;
-        let s = &self.settings;
-        self.agent.enabled.store(s.enabled, Ordering::Relaxed);
-        self.agent.target_fps.store(if s.enabled { s.fps } else { 0 }, Ordering::Relaxed);
-        self.agent.overlay.store(agent::overlay_code(s.overlay), Ordering::Relaxed);
         self.notice = self.agent.notice.lock().unwrap().clone();
         if let Some(e) = self.agent.error.lock().unwrap().take() {
             self.error = Some(e);
@@ -578,28 +572,32 @@ impl App {
                     )).size(11.0).color(theme::DIM));
                 }
 
-                section(ui, "Hotkeys");
-                ui.label(RichText::new(
-                    "On KDE Plasma these keys are set up automatically and work from the next login; change them in \
-                     System Settings → Keyboard → Shortcuts → Framewarden. On other desktops, bind the commands yourself.",
-                ).size(11.0).color(theme::DIM));
-                for (keys, arg, what) in [
-                    ("Alt+Shift+L", "--toggle", "limiter on/off"),
-                    ("Alt+Shift+↑", "--fps-up", "+5 FPS"),
-                    ("Alt+Shift+↓", "--fps-down", "−5 FPS"),
-                ] {
-                    ui.horizontal(|ui| {
-                        ui.add_sized([84.0, ROW_HEIGHT], egui::Label::new(RichText::new(keys).size(11.0)));
-                        ui.label(RichText::new(what).size(11.0).color(theme::DIM));
+            }
+
+            section(ui, "Hotkeys");
+            ui.label(RichText::new(if LINUX {
+                "On KDE Plasma these keys are set up automatically and work from the next login; change them in \
+                 System Settings → Keyboard → Shortcuts → Framewarden. On other desktops, bind the commands yourself."
+            } else {
+                "Work in every game while Framewarden runs, also minimized."
+            }).size(11.0).color(theme::DIM));
+            for (keys, arg, what) in [
+                ("Alt+Shift+L", "--toggle", "limiter on/off"),
+                ("Alt+Shift+↑", "--fps-up", "+5 FPS"),
+                ("Alt+Shift+↓", "--fps-down", "−5 FPS"),
+            ] {
+                ui.horizontal(|ui| {
+                    ui.add_sized([84.0, ROW_HEIGHT], egui::Label::new(RichText::new(keys).size(11.0)));
+                    ui.label(RichText::new(what).size(11.0).color(theme::DIM));
+                    if LINUX {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let cmd = format!("{} {arg}", self.exe);
                             ui.add(egui::TextEdit::singleline(&mut cmd.as_str())
                                 .desired_width(ui.available_width())
                                 .font(egui::TextStyle::Monospace));
                         });
-                    });
-                }
-
+                    }
+                });
             }
 
             if let Some(d) = &display {
@@ -658,12 +656,20 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    /// Also runs while the window is minimized, so the per-game FPS and the
+    /// settings keep following the game.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.last_scan.elapsed() >= Duration::from_secs(1) {
             self.scan();
         }
         #[cfg(windows)]
         self.sync_agent();
+        self.save_if_due();
+        // Keep polling for new logs and pending saves without burning CPU.
+        ctx.request_repaint_after(Duration::from_millis(250));
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let frames = self.live_file.as_deref().and_then(live::read);
         let previous = self.live.take();
         match (frames, previous) {
@@ -694,10 +700,9 @@ impl eframe::App for App {
                     self.graph_ui(ui);
                 }
             });
-        self.save_if_due();
-        // Keep polling for new logs and pending saves without burning CPU.
-        let graph_live = self.live.is_some() && !self.show_settings;
-        ctx.request_repaint_after(if graph_live { LIVE_REPAINT } else { Duration::from_millis(250) });
+        if self.live.is_some() && !self.show_settings {
+            ctx.request_repaint_after(LIVE_REPAINT);
+        }
     }
 }
 
@@ -721,7 +726,7 @@ fn run_command(cmd: &str) -> i32 {
         "--fps-up" => s.fps = config::clamp_fps(s.fps + FPS_STEP),
         "--fps-down" => s.fps = config::clamp_fps(s.fps.saturating_sub(FPS_STEP)),
         _ => {
-            eprintln!("Usage: framewarden [--install | --toggle | --fps-up | --fps-down]");
+            eprintln!("Usage: framewarden [--install | --toggle | --fps-up | --fps-down | --minimized]");
             return 2;
         }
     }
@@ -738,7 +743,9 @@ fn run_command(cmd: &str) -> i32 {
 }
 
 fn main() -> eframe::Result {
-    if let Some(cmd) = std::env::args().nth(1) {
+    let arg = std::env::args().nth(1);
+    let minimized = arg.as_deref() == Some("--minimized");
+    if let Some(cmd) = arg.filter(|_| !minimized) {
         std::process::exit(run_command(&cmd));
     }
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/framewarden.png")).expect("embedded icon is a valid PNG");
@@ -751,5 +758,10 @@ fn main() -> eframe::Result {
             .with_min_inner_size([380.0, 260.0]),
         ..Default::default()
     };
-    eframe::run_native("Framewarden", options, Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))))
+    eframe::run_native("Framewarden", options, Box::new(move |cc| {
+        if minimized {
+            cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+        Ok(Box::new(App::new(&cc.egui_ctx)))
+    }))
 }

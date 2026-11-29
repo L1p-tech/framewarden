@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the portable archive in the Steam Runtime SDK
+        run: sh packaging/portable/build.sh
+      - name: Test
+        run: >
+          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/src" -w /src
+          -e CARGO_HOME=/src/target-portable/cargo-home -e CARGO_TARGET_DIR=/src/target-portable
+          framewarden-build cargo test --locked --release --workspace
+      - name: Check that the binaries need at most glibc 2.30
+        run: |
+          for f in dist/framewarden-*-x86_64/framewarden dist/framewarden-*-x86_64/libframewarden_layer.so dist/framewarden-*-x86_64/lib32/libframewarden_layer.so; do
+            max=$(objdump -T "$f" | grep -o 'GLIBC_[0-9.]*' | sort -V | tail -1)
+            echo "$f: $max"
+            [ "$(printf '%s\nGLIBC_2.30\n' "$max" | sort -V | tail -1)" = GLIBC_2.30 ]
+          done
+      - name: Checksum
+        run: cd dist && for f in *.tar.gz; do sha256sum "$f" > "$f.sha256"; done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/*.tar.gz*
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          cargo build --locked --release --workspace
+      - name: Test
+        run: cargo test --locked --release --workspace
+      - name: Build the installer and the zip
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches.Groups[1].Value
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          & $iscc "/DAppVersion=$version" packaging\windows\framewarden.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $stage = "dist\framewarden-$version-windows-x64"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item target\release\framewarden.exe, target\release\framewarden_hook.dll, LICENSE, README.md $stage
+          Compress-Archive -Path $stage -DestinationPath "$stage.zip" -Force
+          Get-ChildItem dist\*.exe, dist\*.zip | ForEach-Object {
+            "{0}  {1}" -f (Get-FileHash $_ -Algorithm SHA256).Hash.ToLower(), $_.Name | Out-File -Encoding ascii -NoNewline "$($_.FullName).sha256"
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            dist/*.exe*
+            dist/*.zip*
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Attach the files to a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          gh release view "$tag" >/dev/null 2>&1 || gh release create "$tag" --draft --title "Framewarden ${tag#v}" --notes ""
+          gh release upload "$tag" dist/* --clobber

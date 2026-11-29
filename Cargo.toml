@@ -3,7 +3,7 @@ name = "framewarden"
 version = "0.2.0"
 edition = "2024"
 license = "MIT"
-description = "Frame limiter for Linux games with a live frame-time graph"
+description = "Frame limiter for games on Linux and Windows with a live frame-time graph"
 
 [workspace]
 members = ["hook", "layer", "pacing"]
@@ -15,4 +15,4 @@ egui_plot = "0.38.0"
 serde_json = "1.0.154"
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
