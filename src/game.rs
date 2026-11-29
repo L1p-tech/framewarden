@@ -66,16 +66,23 @@ fn process_name(dir: &std::path::Path) -> Option<String> {
     std::fs::read_to_string(dir.join("comm")).ok().map(|c| c.trim().to_owned())
 }
 
-/// On Windows only games with Framewarden's dxgi.dll log frames, so the game
-/// is the process whose log changed last.
+/// On Windows only games with Framewarden's hook log frames. The game in
+/// front wins, so a game left running in the background does not take the
+/// limit over; otherwise the one that presented last.
 #[cfg(windows)]
 pub fn running() -> Option<String> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let mut front = 0;
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut front) };
     live::presenting()
         .into_iter()
-        .filter_map(|(t, path)| Some((t, process_name(live::pid(&path)?)?)))
-        .filter(|(_, name)| !is_helper(name))
-        .max_by_key(|(t, _)| *t)
-        .map(|(_, name)| name)
+        .filter_map(|(t, path)| {
+            let pid = live::pid(&path)?;
+            Some((pid == front, t, process_name(pid)?))
+        })
+        .filter(|(_, _, name)| !is_helper(name))
+        .max_by_key(|(in_front, t, _)| (*in_front, *t))
+        .map(|(_, _, name)| name)
 }
 
 /// File name of a process's executable.

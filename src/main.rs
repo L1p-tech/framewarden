@@ -7,6 +7,8 @@ mod gpu;
 mod install;
 mod live;
 #[cfg(windows)]
+mod agent;
+#[cfg(windows)]
 mod inject;
 mod session;
 
@@ -108,9 +110,9 @@ struct App {
     show_settings: bool,
     game: Option<String>,
     games: BTreeMap<String, u32>,
-    /// Windows: processes already handled, so each game is looked at once.
-    #[cfg_attr(not(windows), allow(dead_code))]
-    handled: std::collections::HashSet<u32>,
+    /// Windows: the thread that hooks games and draws the overlay.
+    #[cfg(windows)]
+    agent: std::sync::Arc<agent::Shared>,
     /// Windows: why the game in front is not limited (anti-cheat, 32-bit).
     notice: Option<String>,
     gpu: Option<gpu::Gpu>,
@@ -151,7 +153,8 @@ impl App {
             show_settings: false,
             game: None,
             games,
-            handled: Default::default(),
+            #[cfg(windows)]
+            agent: agent::start(),
             notice: None,
             gpu: gpu::Gpu::detect(),
             gpu_reading: None,
@@ -176,8 +179,6 @@ impl App {
 
     fn scan(&mut self) {
         self.last_scan = Instant::now();
-        #[cfg(windows)]
-        self.hook_foreground_game();
         self.gpu_reading = self.gpu.as_ref().and_then(|g| g.read());
         self.live_file = live::find();
         self.adopt_external_change();
@@ -200,24 +201,18 @@ impl App {
         }
     }
 
-    /// Loads the hook into the game in front, once per game process, while the
-    /// limiter is on.
+    /// Hands the current settings to the background thread and picks up what
+    /// it found.
     #[cfg(windows)]
-    fn hook_foreground_game(&mut self) {
-        if !self.settings.enabled {
-            return;
-        }
-        match inject::foreground_game() {
-            Some(inject::Found::Game { pid, name }) if self.handled.insert(pid) => {
-                self.notice = None;
-                if let Err(e) = inject::inject(pid) {
-                    self.error = Some(format!("{name}: {e}"));
-                }
-            }
-            Some(inject::Found::Skipped { pid, name, reason }) if self.handled.insert(pid) => {
-                self.notice = Some(format!("{name}: {reason}"));
-            }
-            _ => {}
+    fn sync_agent(&mut self) {
+        use std::sync::atomic::Ordering;
+        let s = &self.settings;
+        self.agent.enabled.store(s.enabled, Ordering::Relaxed);
+        self.agent.target_fps.store(if s.enabled { s.fps } else { 0 }, Ordering::Relaxed);
+        self.agent.overlay.store(agent::overlay_code(s.overlay), Ordering::Relaxed);
+        self.notice = self.agent.notice.lock().unwrap().clone();
+        if let Some(e) = self.agent.error.lock().unwrap().take() {
+            self.error = Some(e);
         }
     }
 
@@ -540,24 +535,28 @@ impl App {
                 self.error = Some(format!("Could not save per-game FPS: {e}"));
             }
 
-            if LINUX {
-                section(ui, "Overlay");
-                ui.horizontal(|ui| {
-                    for (val, name) in [(Overlay::Off, "Off"), (Overlay::Compact, "FPS"), (Overlay::Graph, "FPS + graph")] {
-                        if choice(ui, s.overlay == val, name).clicked() {
-                            s.overlay = val;
-                        }
+            section(ui, "Overlay");
+            ui.horizontal(|ui| {
+                for (val, name) in [(Overlay::Off, "Off"), (Overlay::Compact, "FPS"), (Overlay::Graph, "FPS + graph")] {
+                    if choice(ui, s.overlay == val, name).clicked() {
+                        s.overlay = val;
                     }
-                });
-                if s.overlay != Overlay::Off {
-                    let (text, color) = if self.mangohud_installed {
-                        ("The overlay comes from MangoHud and changes the launch option below.", theme::DIM)
-                    } else {
-                        ("The overlay needs MangoHud, which is not installed.", theme::WARN)
-                    };
-                    ui.label(RichText::new(text).size(11.0).color(color));
                 }
+            });
+            if s.overlay != Overlay::Off && !LINUX {
+                ui.label(RichText::new(
+                    "Shows over the game while it is in front, in borderless or windowed mode, not in exclusive fullscreen.",
+                ).size(11.0).color(theme::DIM));
+            } else if s.overlay != Overlay::Off {
+                let (text, color) = if self.mangohud_installed {
+                    ("The overlay comes from MangoHud and changes the launch option below.", theme::DIM)
+                } else {
+                    ("The overlay needs MangoHud, which is not installed.", theme::WARN)
+                };
+                ui.label(RichText::new(text).size(11.0).color(color));
+            }
 
+            if LINUX {
                 section(ui, "Steam launch option");
                 let opt = self.paths.launch_option(s);
                 ui.horizontal(|ui| {
@@ -663,6 +662,8 @@ impl eframe::App for App {
         if self.last_scan.elapsed() >= Duration::from_secs(1) {
             self.scan();
         }
+        #[cfg(windows)]
+        self.sync_agent();
         let frames = self.live_file.as_deref().and_then(live::read);
         let previous = self.live.take();
         match (frames, previous) {

@@ -1,0 +1,242 @@
+//! Windows: a background thread that keeps working while the window is
+//! minimized. It loads the hook into the game in front (see inject.rs) and
+//! draws the in-game FPS overlay: a small always-on-top window over the game
+//! that ignores the mouse and shows only while the game is in front.
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, CLEARTYPE_QUALITY, CreateFontW, CreatePen, CreateSolidBrush, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DeleteObject,
+    DrawTextW, EndPaint, FW_BOLD, FillRect, InvalidateRect, LineTo, MoveToEx, PAINTSTRUCT, PS_SOLID, SelectObject,
+    SetBkMode, SetTextColor, TRANSPARENT,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
+    HWND_TOPMOST, LWA_ALPHA, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, TranslateMessage, WM_PAINT, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+};
+
+use crate::config::Overlay;
+use crate::{inject, live};
+
+const TICK: Duration = Duration::from_millis(100);
+const HOOK_INTERVAL: Duration = Duration::from_secs(1);
+const OVERLAY_INTERVAL: Duration = Duration::from_millis(250);
+/// Frames the overlay's numbers average over.
+const AVERAGE_MS: f64 = 500.0;
+/// Length of the overlay's graph.
+const GRAPH_MS: f64 = 2000.0;
+
+/// What the window and the thread share.
+#[derive(Default)]
+pub struct Shared {
+    pub enabled: AtomicBool,
+    /// The limit while the limiter is on, else 0; drawn as a guide in the graph.
+    pub target_fps: AtomicU32,
+    pub overlay: AtomicU8,
+    /// Why the game in front is not limited (anti-cheat, 32-bit).
+    pub notice: Mutex<Option<String>>,
+    pub error: Mutex<Option<String>>,
+}
+
+pub fn overlay_code(o: Overlay) -> u8 {
+    match o {
+        Overlay::Off => 0,
+        Overlay::Compact => 1,
+        Overlay::Graph => 2,
+    }
+}
+
+pub fn start() -> Arc<Shared> {
+    let shared = Arc::new(Shared::default());
+    let thread_shared = shared.clone();
+    std::thread::spawn(move || run(&thread_shared));
+    shared
+}
+
+fn run(shared: &Shared) {
+    let overlay = unsafe { create_overlay() };
+    let mut handled = HashSet::new();
+    let mut hooked_at = Instant::now() - HOOK_INTERVAL;
+    let mut drawn_at = Instant::now() - OVERLAY_INTERVAL;
+    loop {
+        let mut msg: MSG = unsafe { std::mem::zeroed() };
+        while unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
+            unsafe {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        if hooked_at.elapsed() >= HOOK_INTERVAL {
+            hooked_at = Instant::now();
+            if shared.enabled.load(Ordering::Relaxed) {
+                hook_foreground_game(shared, &mut handled);
+            }
+        }
+        if drawn_at.elapsed() >= OVERLAY_INTERVAL && !overlay.is_null() {
+            drawn_at = Instant::now();
+            let target = shared.target_fps.load(Ordering::Relaxed);
+            unsafe { update_overlay(overlay, shared.overlay.load(Ordering::Relaxed), (target > 0).then(|| 1000.0 / target as f64)) };
+        }
+        std::thread::sleep(TICK);
+    }
+}
+
+/// Loads the hook into the game in front, once per game process.
+fn hook_foreground_game(shared: &Shared, handled: &mut HashSet<u32>) {
+    match inject::foreground_game() {
+        Some(inject::Found::Game { pid, name }) if handled.insert(pid) => {
+            *shared.notice.lock().unwrap() = None;
+            if let Err(e) = inject::inject(pid) {
+                *shared.error.lock().unwrap() = Some(format!("{name}: {e}"));
+            }
+        }
+        Some(inject::Found::Skipped { pid, name, reason }) if handled.insert(pid) => {
+            *shared.notice.lock().unwrap() = Some(format!("{name}: {reason}"));
+        }
+        _ => {}
+    }
+}
+
+/// What the overlay shows, read by its window procedure.
+struct Reading {
+    fps: f64,
+    frame_ms: f64,
+    graph: Vec<f64>,
+    target_ms: Option<f64>,
+}
+
+static READING: Mutex<Option<Reading>> = Mutex::new(None);
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
+    r as u32 | (g as u32) << 8 | (b as u32) << 16
+}
+
+unsafe fn create_overlay() -> HWND {
+    let class = wide("FramewardenOverlay");
+    unsafe {
+        let instance = GetModuleHandleW(std::ptr::null());
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(overlay_proc),
+            hInstance: instance,
+            lpszClassName: class.as_ptr(),
+            ..std::mem::zeroed()
+        };
+        RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            class.as_ptr(),
+            wide("Framewarden overlay").as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            160,
+            30,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            instance,
+            std::ptr::null(),
+        );
+        if !hwnd.is_null() {
+            SetLayeredWindowAttributes(hwnd, 0, 210, LWA_ALPHA);
+        }
+        hwnd
+    }
+}
+
+/// The live log of the game whose window is in front, if any.
+fn foreground_log() -> Option<(std::path::PathBuf, RECT)> {
+    let window = unsafe { GetForegroundWindow() };
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(window, &mut pid) };
+    let path = live::presenting().into_iter().map(|(_, p)| p).find(|p| live::pid(p) == Some(pid))?;
+    let mut rect: RECT = unsafe { std::mem::zeroed() };
+    (unsafe { GetWindowRect(window, &mut rect) } != 0).then_some((path, rect))
+}
+
+unsafe fn update_overlay(hwnd: HWND, mode: u8, target_ms: Option<f64>) {
+    let shown = (mode != 0).then(foreground_log).flatten().and_then(|(path, rect)| Some((live::read(&path)?, rect)));
+    let Some((frames, rect)) = shown else {
+        unsafe { ShowWindow(hwnd, SW_HIDE) };
+        return;
+    };
+    let window = |ms: f64| {
+        let mut total = 0.0;
+        frames.iter().rev().take_while(|f| {
+            total += **f;
+            total <= ms
+        }).copied().collect::<Vec<f64>>()
+    };
+    let recent = window(AVERAGE_MS);
+    let frame_ms = recent.iter().sum::<f64>() / recent.len().max(1) as f64;
+    let mut graph = window(GRAPH_MS);
+    graph.reverse();
+    *READING.lock().unwrap() = Some(Reading { fps: 1000.0 / frame_ms, frame_ms, graph, target_ms });
+    let (width, height) = if mode == 2 { (200, 74) } else { (160, 30) };
+    unsafe {
+        SetWindowPos(hwnd, HWND_TOPMOST, rect.left + 8, rect.top + 8, width, height, SWP_NOACTIVATE);
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        InvalidateRect(hwnd, std::ptr::null(), 1);
+    }
+}
+
+unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg != WM_PAINT {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    unsafe {
+        let mut ps: PAINTSTRUCT = std::mem::zeroed();
+        let dc = BeginPaint(hwnd, &mut ps);
+        let mut rect: RECT = std::mem::zeroed();
+        windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rect);
+        let background = CreateSolidBrush(rgb(20, 20, 20));
+        FillRect(dc, &rect, background);
+        DeleteObject(background);
+        if let Some(r) = READING.lock().unwrap().as_ref() {
+            let font = CreateFontW(18, 0, 0, 0, FW_BOLD as i32, 0, 0, 0, 0, 0, 0, CLEARTYPE_QUALITY as u32, 0, wide("Consolas").as_ptr());
+            let old_font = SelectObject(dc, font);
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetTextColor(dc, rgb(46, 196, 134));
+            let mut text = wide(&format!("{:.0} FPS  {:.1} ms", r.fps, r.frame_ms));
+            let mut line = RECT { left: 8, top: 0, right: rect.right, bottom: 30 };
+            DrawTextW(dc, text.as_mut_ptr(), -1, &mut line, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+            SelectObject(dc, old_font);
+            DeleteObject(font);
+            if rect.bottom > 40 && r.graph.len() > 1 {
+                let (top, bottom) = (32.0, rect.bottom as f64 - 6.0);
+                let max = r.graph.iter().cloned().fold(r.target_ms.unwrap_or(0.0) * 2.0, f64::max).max(1.0);
+                let y = |ms: f64| (bottom - (ms / max) * (bottom - top)) as i32;
+                let width = rect.right as f64 - 16.0;
+                let x = |i: usize| (8.0 + i as f64 * width / (r.graph.len() - 1) as f64) as i32;
+                if let Some(t) = r.target_ms {
+                    let guide = CreatePen(PS_SOLID, 1, rgb(105, 105, 105));
+                    let old = SelectObject(dc, guide);
+                    MoveToEx(dc, 8, y(t), std::ptr::null_mut());
+                    LineTo(dc, rect.right - 8, y(t));
+                    SelectObject(dc, old);
+                    DeleteObject(guide);
+                }
+                let pen = CreatePen(PS_SOLID, 1, rgb(46, 196, 134));
+                let old = SelectObject(dc, pen);
+                MoveToEx(dc, x(0), y(r.graph[0]), std::ptr::null_mut());
+                for (i, ms) in r.graph.iter().enumerate().skip(1) {
+                    LineTo(dc, x(i), y(*ms));
+                }
+                SelectObject(dc, old);
+                DeleteObject(pen);
+            }
+        }
+        EndPaint(hwnd, &ps);
+    }
+    0
+}
