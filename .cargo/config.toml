@@ -1,0 +1,4 @@
+# Windows builds link the C runtime statically, so the app and the dxgi.dll
+# run without the Visual C++ redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

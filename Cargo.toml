@@ -6,7 +6,7 @@ license = "MIT"
 description = "Frame limiter for Linux games with a live frame-time graph"
 
 [workspace]
-members = ["layer", "pacing"]
+members = ["dxgi", "layer", "pacing"]
 
 [dependencies]
 dirs = "7.0.0"

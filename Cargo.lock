@@ -1205,6 +1205,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "framewarden_dxgi"
+version = "0.2.0"
+dependencies = [
+ "framewarden_pacing",
+ "windows",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "framewarden_layer"
 version = "0.2.0"
 dependencies = [
