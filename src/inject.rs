@@ -144,6 +144,10 @@ pub fn foreground_game() -> Option<Found> {
     if is_32bit(pid) {
         return Some(Found::Skipped { pid, name, reason: "32-bit games are not supported yet.".to_owned() });
     }
+    // A Vulkan game already gets the limit from the layer, which logs its frames.
+    if crate::live::presenting().iter().any(|(_, log)| crate::live::pid(log) == Some(pid)) {
+        return None;
+    }
     if let Some(ac) = anti_cheat(&modules, &exe) {
         return Some(Found::Skipped { pid, name, reason: format!("Anti-cheat found ({ac}), so Framewarden stays out of this game.") });
     }

@@ -5,7 +5,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
 const LAYER_MANIFEST: &str = include_str!("../layer/framewarden_layer.json.in");
+#[cfg(unix)]
 const DESKTOP_FILE: &str = include_str!("../assets/framewarden.desktop");
 
 fn exe() -> Result<PathBuf, String> {
@@ -23,9 +25,11 @@ fn write_if_changed(file: &Path, content: &str) -> std::io::Result<()> {
 }
 
 /// Where distribution packages put the layer manifest.
+#[cfg(unix)]
 const SYSTEM_MANIFEST: &str = "/usr/share/vulkan/implicit_layer.d/framewarden_layer.json";
 
 /// 32-bit and 64-bit layers need distinct names, or the loader ignores one.
+#[cfg(unix)]
 fn manifest(lib: &Path, name_suffix: &str) -> String {
     let path = serde_json::Value::String(lib.to_string_lossy().into_owned()).to_string();
     LAYER_MANIFEST.replace("\"@LIBRARY_PATH@\"", &path).replace("@NAME_SUFFIX@", name_suffix)
@@ -35,6 +39,7 @@ fn manifest(lib: &Path, name_suffix: &str) -> String {
 /// for builds run from the source tree or an unpacked archive. A system-wide
 /// installation brings its own manifests. The layer only activates in games
 /// started with FRAMEWARDEN=1.
+#[cfg(unix)]
 pub fn layer() -> Result<(), String> {
     let exe = exe()?;
     let dir = exe.parent().ok_or("Could not locate Framewarden's folder")?;
@@ -58,9 +63,79 @@ pub fn layer() -> Result<(), String> {
     Ok(())
 }
 
+/// Windows gets the layer for every Vulkan program of this user instead of a
+/// start option: the manifest goes next to the executable and the Vulkan
+/// loader picks it up through the user's registry. The layer itself keeps to
+/// the program in front and skips games with anti-cheat.
+#[cfg(windows)]
+pub fn layer() -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Registry::{
+        HKEY_CURRENT_USER, KEY_SET_VALUE, REG_DWORD, RegCloseKey, RegCreateKeyExW, RegSetValueExW,
+    };
+
+    let exe = exe()?;
+    let dir = exe.parent().ok_or("Could not locate Framewarden's folder")?;
+    let lib = dir.join("framewarden_layer.dll");
+    if !lib.exists() {
+        return Err(format!("Vulkan layer missing: {}", lib.display()));
+    }
+    let manifest = dir.join("framewarden_layer.json");
+    let layer = serde_json::json!({
+        "file_format_version": "1.0.0",
+        "layer": {
+            "name": "VK_LAYER_FRAMEWARDEN_timing",
+            "type": "GLOBAL",
+            "api_version": "1.3.0",
+            "library_path": lib.to_string_lossy(),
+            "implementation_version": "1",
+            "description": "Framewarden frame timing",
+            "functions": {
+                "vkNegotiateLoaderLayerInterfaceVersion": "vkNegotiateLoaderLayerInterfaceVersion"
+            },
+            "disable_environment": {
+                "DISABLE_FRAMEWARDEN": "1"
+            }
+        }
+    });
+    write_if_changed(&manifest, &layer.to_string()).map_err(|e| format!("Could not install the Vulkan layer: {e}"))?;
+
+    let wide = |s: &str| std::ffi::OsStr::new(s).encode_wide().chain([0]).collect::<Vec<u16>>();
+    let subkey = wide("Software\\Khronos\\Vulkan\\ImplicitLayers");
+    let value = wide(&manifest.to_string_lossy());
+    unsafe {
+        let mut key = std::ptr::null_mut();
+        let mut created = 0;
+        let status = RegCreateKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, std::ptr::null(), 0, KEY_SET_VALUE, std::ptr::null(), &mut key, &mut created);
+        if status != 0 {
+            return Err(format!("Could not register the Vulkan layer (error {status})"));
+        }
+        let disabled: u32 = 0;
+        let status = RegSetValueExW(
+            key,
+            value.as_ptr(),
+            0,
+            REG_DWORD,
+            std::ptr::from_ref(&disabled).cast(),
+            4,
+        );
+        RegCloseKey(key);
+        if status != 0 {
+            return Err(format!("Could not register the Vulkan layer (error {status})"));
+        }
+    }
+    Ok(())
+}
+
 /// KDE's global shortcut service reads default app shortcuts (X-KDE-Shortcuts)
 /// from kglobalaccel/*.desktop when the session starts, so the hotkeys work
 /// from the next login on. Other desktops bind the commands by hand.
+#[cfg(windows)]
+pub fn kde_shortcuts() -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(unix)]
 pub fn kde_shortcuts() -> Result<(), String> {
     if !std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.split(':').any(|part| part == "KDE")) {
         return Ok(());

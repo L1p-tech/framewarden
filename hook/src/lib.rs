@@ -100,6 +100,12 @@ unsafe fn pin() -> bool {
 
 unsafe fn install() {
     log("loaded");
+    // A Vulkan game already gets its limit from the layer, which logs its
+    // frames; a second writer would mix up one log.
+    if unsafe { GetModuleHandleW(w!("framewarden_layer.dll")).is_ok() } {
+        log("the Vulkan layer is in charge, not hooking");
+        return;
+    }
     unsafe {
         if !pin() {
             log("could not pin the DLL, not hooking");

@@ -5,12 +5,18 @@
 //! Games that use AMD Anti-Lag (VK_AMD_anti_lag) get the limit passed to the
 //! driver instead, which then waits right before the game reads input. The
 //! own wait in vkQueuePresentKHR is skipped while that happens.
+//!
+//! On Windows the layer is registered for every Vulkan program of the user
+//! (see host.rs), so it only works while its own process is in front.
 
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
 use std::mem::transmute;
 use std::ptr::{null, null_mut};
 use std::sync::{LazyLock, Mutex, MutexGuard};
+
+#[cfg(windows)]
+mod host;
 
 type Handle = *mut c_void;
 type VkResult = i32;
@@ -196,6 +202,10 @@ unsafe extern "system" fn queue_present(queue: Handle, info: *const c_void) -> V
     let Some(present) = lock(&DEVICES).get(&unsafe { dispatch_key(queue) }).and_then(|d| d.present) else {
         return ERROR_INITIALIZATION_FAILED;
     };
+    #[cfg(windows)]
+    if !host::wanted() {
+        return unsafe { present(queue, info) };
+    }
     framewarden_pacing::present(|| unsafe { present(queue, info) })
 }
 
@@ -267,6 +277,12 @@ unsafe extern "system" fn get_device_proc_addr(device: Handle, name: *const c_ch
 pub unsafe extern "system" fn vkNegotiateLoaderLayerInterfaceVersion(v: *mut NegotiateLayerInterface) -> VkResult {
     let Some(v) = (unsafe { v.as_mut() }) else { return ERROR_INITIALIZATION_FAILED };
     if v.s_type != LAYER_NEGOTIATE_INTERFACE_STRUCT {
+        return ERROR_INITIALIZATION_FAILED;
+    }
+    // Registered for every Vulkan program on Windows, so a game with anti-cheat
+    // gets the plain driver instead.
+    #[cfg(windows)]
+    if host::anti_cheat().is_some() {
         return ERROR_INITIALIZATION_FAILED;
     }
     v.loader_layer_interface_version = v.loader_layer_interface_version.min(2);

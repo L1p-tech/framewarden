@@ -54,7 +54,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $stage = "dist\framewarden-$version-windows-x64"
           New-Item -ItemType Directory -Force $stage | Out-Null
-          Copy-Item target\release\framewarden.exe, target\release\framewarden_hook.dll, LICENSE, README.md $stage
+          Copy-Item target\release\framewarden.exe, target\release\framewarden_hook.dll, target\release\framewarden_layer.dll, LICENSE, README.md $stage
           Compress-Archive -Path $stage -DestinationPath "$stage.zip" -Force
           Get-ChildItem dist\*.exe, dist\*.zip | ForEach-Object {
             "{0}  {1}" -f (Get-FileHash $_ -Algorithm SHA256).Hash.ToLower(), $_.Name | Out-File -Encoding ascii -NoNewline "$($_.FullName).sha256"

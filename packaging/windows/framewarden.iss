@@ -38,6 +38,7 @@ Name: "autostart"; Description: "Start Framewarden minimized when I sign in"
 [Files]
 Source: "{#SourceDir}\framewarden.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\framewarden_hook.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\framewarden_layer.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete
 Source: "..\..\assets\framewarden.ico"; DestDir: "{app}"
 Source: "..\..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"
 Source: "..\..\README.md"; DestDir: "{app}"
@@ -49,9 +50,13 @@ Name: "{autodesktop}\Framewarden"; Filename: "{app}\framewarden.exe"; IconFilena
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Framewarden"; ValueData: """{app}\framewarden.exe"" --minimized"; Tasks: autostart; Flags: uninsdeletevalue
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "Framewarden"; Tasks: not autostart; Flags: deletevalue
+Root: HKCU; Subkey: "Software\Khronos\Vulkan\ImplicitLayers"; ValueType: none; ValueName: "{app}\framewarden_layer.json"; Flags: deletevalue
 
 [Run]
 Filename: "{app}\framewarden.exe"; Description: "Start Framewarden"; Flags: nowait postinstall skipifsilent
+
+[UninstallDelete]
+Type: files; Name: "{app}\framewarden_layer.json"
 
 [UninstallRun]
 Filename: "{sys}\taskkill.exe"; Parameters: "/IM framewarden.exe /F"; Flags: runhidden; RunOnceId: "StopFramewarden"

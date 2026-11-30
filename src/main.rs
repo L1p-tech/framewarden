@@ -144,7 +144,7 @@ impl App {
         session::prune(&paths.log_dir, KEEP_LOGS);
         let mut games = config::load_games(&paths.games_file);
         games.retain(|g, _| !game::is_helper(g));
-        let install_error = if LINUX { install::layer().and_then(|()| install::kde_shortcuts()).err() } else { None };
+        let install_error = install::layer().and_then(|()| install::kde_shortcuts()).err();
         let mut app = App {
             paths,
             saved: settings.clone(),
@@ -722,7 +722,7 @@ fn run_command(cmd: &str) -> i32 {
     let paths = Paths::new();
     let mut s = config::load(&paths.config_file);
     match cmd {
-        "--install" if LINUX => {
+        "--install" => {
             if let Err(e) = install::layer().and_then(|()| install::kde_shortcuts()) {
                 eprintln!("{e}");
                 return 1;

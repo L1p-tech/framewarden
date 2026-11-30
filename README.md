@@ -27,7 +27,7 @@
 - **Less input lag in Proton games.** *Short render queue* stops DXVK and VKD3D-Proton from preparing frames ahead. Games with AMD Anti-Lag hand the limit to the driver, which waits right before input is read.
 - **Game list.** Change or remove the FPS remembered for each game in the settings.
 - **Hotkeys.** Toggle the limiter or change the FPS from inside the game.
-- **Windows: finds the game by itself.** No setup per game: Framewarden limits the Direct3D 11 or 12 game in front and shows an FPS overlay over it. It stays out of games with anti-cheat.
+- **Windows: finds the game by itself.** No setup per game: Framewarden limits the Vulkan or Direct3D game in front and shows an FPS overlay over it. It stays out of games with anti-cheat.
 - **GPU readout.** Shows power draw and temperature (AMD).
 - **64- and 32-bit games.** Includes a layer for each (Linux).
 - **Optional overlay.** MangoHud on Linux, a built-in FPS overlay on Windows.
@@ -82,10 +82,10 @@ The app shows the exact launch option to copy, including the MangoHud part if th
 ### Windows
 
 1. **Keep Framewarden running**, minimized is fine.
-2. **Start the game.** About 10 seconds after its window comes to the front, Framewarden loads its hook into it and the limit applies. Nothing needs to be set up per game.
+2. **Start the game.** Vulkan games get the limit from Framewarden's Vulkan layer as soon as they draw frames. Direct3D 11 and 12 games get it about 10 seconds after their window comes to the front. Nothing needs to be set up per game.
 3. **Pick a limit** in the app or with the hotkeys. The FPS overlay shows over the game in borderless or windowed mode, not in exclusive fullscreen.
 
-Games where Framewarden finds anti-cheat (EAC, BattlEye, Vanguard and others) are left alone, and the app tells you why. 32-bit games are not supported on Windows yet.
+The Vulkan layer is registered for every Vulkan program of your user, so it sees every game without a start option. It only limits while its own window is in front, and in a game where it finds anti-cheat (EAC, BattlEye, Vanguard and others) it switches itself off at startup. 32-bit games are not supported on Windows yet.
 
 ### Hotkeys
 
@@ -106,7 +106,7 @@ framewarden --fps-down
 ### Tips
 
 - **Frame generation:** the limit counts generated frames too. With Lossless Scaling (LSFG), set the limit to 50–60 FPS, because LSFG multiplies it afterwards.
-- **Anti-cheat:** Framewarden loads code into the game: the Vulkan layer on Linux, the hook DLL on Windows. Online games with anti-cheat (EAC, BattlEye) may not allow that and may ban you. It is meant for single-player games. Check the game's rules first; use at your own risk.
+- **Anti-cheat:** Framewarden loads code into the game on both systems. On Windows the Vulkan layer is registered for every Vulkan program, though it switches itself off in games where it finds EAC, BattlEye, Vanguard and others. Online games may not allow any of this and may ban you. It is meant for single-player games. Check the game's rules first; use at your own risk.
 
 ## Compatibility
 
@@ -117,7 +117,8 @@ framewarden --fps-down
 | Linux: KDE Plasma 6, AMD GPUs | ✅ Tested |
 | Linux: GNOME, other desktops | ⚠️ Works, hotkeys need manual setup |
 | Linux: NVIDIA, Steam Deck, Flatpak Steam | ❔ Untested |
-| Windows 11: Direct3D 11 games, AMD GPUs | ✅ Tested |
+| Windows 11: Vulkan games (Bloodborne PC port), AMD GPUs | ✅ Tested |
+| Windows 11: Direct3D 11 games (Hollow Knight), AMD GPUs | ✅ Tested |
 | Windows: Direct3D 12 and 10 games, NVIDIA | ❔ Untested |
 | Windows: 32-bit games, Vulkan and OpenGL games | ❌ Not limited yet |
 | Native OpenGL games on Linux | ❌ Not limited |
@@ -137,7 +138,7 @@ flowchart LR
 - **The layer only turns on** for games started with `FRAMEWARDEN=1`. Everything else runs untouched.
 - **Settings** are stored in `~/.config/framewarden`. MangoHud logs, if you use the overlay, go to `~/.local/share/framewarden/logs`.
 
-On Windows the same pacing code (`pacing/`) runs in a hook DLL (`hook/`). The app watches the window in front. When a 64-bit Direct3D game has been there for 10 seconds and shows no sign of anti-cheat, the app loads `framewarden_hook.dll` into it. The hook wraps the swap chain's `Present` and `Present1` and waits there, just like the layer. The control file and the frame logs live in `%TEMP%`, settings in `%APPDATA%\framewarden`.
+On Windows the same pacing code (`pacing/`) runs in two places. The app registers its Vulkan layer (`framewarden_layer.dll`) in `HKCU\Software\Khronos\Vulkan\ImplicitLayers`, so every Vulkan program loads it; it limits only while its own window is in front and not in games with anti-cheat. For Direct3D 11 and 12 games the app waits until the game in front has settled for 10 seconds, then loads `framewarden_hook.dll` into it, which wraps the swap chain's `Present` and `Present1`. The control file and the frame logs live in `%TEMP%`, settings in `%APPDATA%\framewarden`. To keep Framewarden out of one Vulkan program, set `DISABLE_FRAMEWARDEN=1` for it.
 
 ## Build from source
 
