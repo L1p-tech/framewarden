@@ -216,6 +216,10 @@ unsafe extern "system" fn anti_lag_update(device: Handle, data: *const AntiLagDa
     let Some(mut patched) = (unsafe { data.as_ref() }).copied() else {
         return unsafe { next(device, data) };
     };
+    #[cfg(windows)]
+    if !host::wanted() {
+        return unsafe { next(device, data) };
+    }
     if patched.mode == ANTI_LAG_MODE_ON
         && let Some(fps) = framewarden_pacing::hand_to_driver(patched.max_fps)
     {

@@ -748,11 +748,43 @@ fn run_command(cmd: &str) -> i32 {
     }
 }
 
+/// Two windows would fight over the hotkeys and load the hook twice, so a
+/// second start brings the running window to the front instead; a second
+/// start at sign-in just ends.
+#[cfg(windows)]
+fn already_running(minimized: bool) -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, SW_RESTORE, SetForegroundWindow, ShowWindow};
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let name = wide("Local\\Framewarden");
+    // The mutex stays open for the life of the process.
+    let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    if mutex.is_null() || unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+        return false;
+    }
+    if !minimized {
+        let (class, title) = (wide("Window Class"), wide("Framewarden"));
+        let window = unsafe { FindWindowW(class.as_ptr(), title.as_ptr()) };
+        if !window.is_null() {
+            unsafe {
+                ShowWindow(window, SW_RESTORE);
+                SetForegroundWindow(window);
+            }
+        }
+    }
+    true
+}
+
 fn main() -> eframe::Result {
     let arg = std::env::args().nth(1);
     let minimized = arg.as_deref() == Some("--minimized");
     if let Some(cmd) = arg.filter(|_| !minimized) {
         std::process::exit(run_command(&cmd));
+    }
+    #[cfg(windows)]
+    if already_running(minimized) {
+        return Ok(());
     }
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/framewarden.png")).expect("embedded icon is a valid PNG");
     let options = eframe::NativeOptions {

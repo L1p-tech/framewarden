@@ -50,7 +50,7 @@ Name: "{autodesktop}\Framewarden"; Filename: "{app}\framewarden.exe"; IconFilena
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Framewarden"; ValueData: """{app}\framewarden.exe"" --minimized"; Tasks: autostart; Flags: uninsdeletevalue
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "Framewarden"; Tasks: not autostart; Flags: deletevalue
-Root: HKCU; Subkey: "Software\Khronos\Vulkan\ImplicitLayers"; ValueType: none; ValueName: "{app}\framewarden_layer.json"; Flags: deletevalue
+Root: HKCU; Subkey: "Software\Khronos\Vulkan\ImplicitLayers"; ValueType: dword; ValueName: "{app}\framewarden_layer.json"; ValueData: 0; Flags: uninsdeletevalue
 
 [Run]
 Filename: "{app}\framewarden.exe"; Description: "Start Framewarden"; Flags: nowait postinstall skipifsilent

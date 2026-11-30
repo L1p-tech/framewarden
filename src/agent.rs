@@ -34,9 +34,13 @@ const AVERAGE_MS: f64 = 500.0;
 /// Length of the overlay's graph.
 const GRAPH_MS: f64 = 2000.0;
 
-/// Global hotkeys: id, virtual key with Alt+Shift, and the command they run.
-pub const HOTKEYS: [(i32, u32, &str); 3] =
-    [(1, b'L' as u32, "--toggle"), (2, VK_UP as u32, "--fps-up"), (3, VK_DOWN as u32, "--fps-down")];
+/// Global hotkeys: id, virtual key with Alt+Shift, the command they run and
+/// their name for messages.
+const HOTKEYS: [(i32, u32, &str, &str); 3] = [
+    (1, b'L' as u32, "--toggle", "Alt+Shift+L"),
+    (2, VK_UP as u32, "--fps-up", "Alt+Shift+Up"),
+    (3, VK_DOWN as u32, "--fps-down", "Alt+Shift+Down"),
+];
 
 /// What the window and the thread share.
 #[derive(Default)]
@@ -58,12 +62,11 @@ fn run(shared: &Shared) {
     let overlay = unsafe { create_overlay() };
     let taken: Vec<&str> = HOTKEYS
         .iter()
-        .filter(|(id, key, _)| unsafe { RegisterHotKey(std::ptr::null_mut(), *id, MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, *key) } == 0)
-        .map(|(_, _, cmd)| *cmd)
+        .filter(|(id, key, _, _)| unsafe { RegisterHotKey(std::ptr::null_mut(), *id, MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, *key) } == 0)
+        .map(|(_, _, _, keys)| *keys)
         .collect();
     if !taken.is_empty() {
-        *shared.error.lock().unwrap() =
-            Some(format!("Another program already uses the hotkeys for {}.", taken.join(", ")));
+        *shared.error.lock().unwrap() = Some(format!("Another program already uses {}.", taken.join(", ")));
     }
     let mut settings = config::load(&paths.config_file);
     let mut handled = HashSet::new();
@@ -73,7 +76,7 @@ fn run(shared: &Shared) {
         let mut msg: MSG = unsafe { std::mem::zeroed() };
         while unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
             if msg.message == WM_HOTKEY {
-                if let Some((_, _, cmd)) = HOTKEYS.iter().find(|(id, _, _)| *id as usize == msg.wParam) {
+                if let Some((_, _, cmd, _)) = HOTKEYS.iter().find(|(id, _, _, _)| *id as usize == msg.wParam) {
                     crate::run_command(cmd);
                     settings = config::load(&paths.config_file);
                 }
