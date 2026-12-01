@@ -117,13 +117,17 @@ unsafe fn dispatch_key(handle: Handle) -> usize {
 }
 
 /// Finds the loader's link info in a create info's pNext chain.
+/// Only links that lead somewhere count.
 unsafe fn link_info(create_info: *const c_void, s_type: i32) -> Option<&'static mut LayerCreateInfo> {
+    if create_info.is_null() {
+        return None;
+    }
     let mut p = unsafe { (*(create_info as *const ChainHeader)).p_next };
     while !p.is_null() {
         let info = p as *mut LayerCreateInfo;
         unsafe {
             if (*info).s_type == s_type && (*info).function == LAYER_LINK_INFO {
-                return Some(&mut *info);
+                return (!(*info).layer_info.is_null()).then(|| &mut *info);
             }
             p = (*p).p_next;
         }
@@ -204,6 +208,7 @@ unsafe extern "system" fn queue_present(queue: Handle, info: *const c_void) -> V
     };
     #[cfg(windows)]
     if !host::wanted() {
+        framewarden_pacing::pause();
         return unsafe { present(queue, info) };
     }
     framewarden_pacing::present(|| unsafe { present(queue, info) })
@@ -229,9 +234,9 @@ unsafe extern "system" fn anti_lag_update(device: Handle, data: *const AntiLagDa
 }
 
 /// Our own entry point for a Vulkan function, if this layer intercepts it.
-unsafe fn intercept(name: *const c_char) -> VoidFn {
+unsafe fn intercept(name: &[u8]) -> VoidFn {
     let f: unsafe extern "system" fn() = unsafe {
-        match CStr::from_ptr(name).to_bytes() {
+        match name {
             b"vkGetInstanceProcAddr" => transmute(get_instance_proc_addr as GetInstanceProcAddr),
             b"vkGetDeviceProcAddr" => transmute(get_device_proc_addr as GetDeviceProcAddr),
             b"vkCreateInstance" => transmute(create_instance as CreateInstance),
@@ -246,25 +251,41 @@ unsafe fn intercept(name: *const c_char) -> VoidFn {
 }
 
 unsafe extern "system" fn get_instance_proc_addr(instance: Handle, name: *const c_char) -> VoidFn {
-    if let Some(f) = unsafe { intercept(name) } {
-        return Some(f);
-    }
-    if instance.is_null() {
+    if name.is_null() {
         return None;
+    }
+    let name_bytes = unsafe { CStr::from_ptr(name).to_bytes() };
+    // Without an instance only the global functions exist.
+    if instance.is_null() {
+        return match name_bytes {
+            b"vkGetInstanceProcAddr" | b"vkCreateInstance" => unsafe { intercept(name_bytes) },
+            _ => None,
+        };
+    }
+    if let Some(f) = unsafe { intercept(name_bytes) } {
+        return Some(f);
     }
     let next_gipa = lock(&INSTANCES).get(&unsafe { dispatch_key(instance) }).map(|i| i.next_gipa)?;
     unsafe { next_gipa(instance, name) }
 }
 
 unsafe extern "system" fn get_device_proc_addr(device: Handle, name: *const c_char) -> VoidFn {
+    if name.is_null() {
+        return None;
+    }
     let name_bytes = unsafe { CStr::from_ptr(name).to_bytes() };
-    if matches!(name_bytes, b"vkGetDeviceProcAddr" | b"vkDestroyDevice" | b"vkQueuePresentKHR") {
-        return unsafe { intercept(name) };
+    if matches!(name_bytes, b"vkGetDeviceProcAddr" | b"vkDestroyDevice") {
+        return unsafe { intercept(name_bytes) };
     }
     if device.is_null() {
         return None;
     }
-    let next_gdpa = lock(&DEVICES).get(&unsafe { dispatch_key(device) }).map(|d| d.next_gdpa)?;
+    let (next_gdpa, has_present) =
+        lock(&DEVICES).get(&unsafe { dispatch_key(device) }).map(|d| (d.next_gdpa, d.present.is_some()))?;
+    // Devices without VK_KHR_swapchain have no vkQueuePresentKHR.
+    if name_bytes == b"vkQueuePresentKHR" {
+        return if has_present { unsafe { intercept(name_bytes) } } else { None };
+    }
     let next = unsafe { next_gdpa(device, name) };
     if name_bytes == b"vkAntiLagUpdateAMD" && next.is_some() {
         return Some(unsafe { transmute::<AntiLagUpdate, unsafe extern "system" fn()>(anti_lag_update) });
