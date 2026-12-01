@@ -1,4 +1,4 @@
-//! Frame pacing shared by Framewarden's Vulkan layer and its Windows dxgi.dll:
+//! Frame pacing shared by Framewarden's Vulkan layer and its Windows hook DLL:
 //! the limiter, the control file it follows and the frame log the app reads.
 //!
 //! Control file, written by the app and re-read a few times per second so
@@ -20,14 +20,19 @@
 
 use std::fs::{self, File};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CONTROL_POLL: Duration = Duration::from_millis(250);
 /// The last part of every wait is spun instead of slept, because the kernel
-/// can wake a sleeping thread late by tens of microseconds.
-const SPIN: Duration = Duration::from_micros(600);
+/// can wake a sleeping thread late: by tens of microseconds on Linux, by up to
+/// about a millisecond on Windows even with the high-resolution timer that
+/// Rust's thread::sleep uses there.
+const SPIN: Duration = Duration::from_micros(if cfg!(windows) { 1200 } else { 600 });
+/// The game's last frame counts as current while it is this recent.
+const FRESH_MS: u64 = 1500;
 /// A driver-side limiter (AMD Anti-Lag) counts as in charge while the game
 /// called it this recently.
 const DRIVER_HOLD: Duration = Duration::from_secs(1);
@@ -36,6 +41,7 @@ pub const MAGIC: &[u8; 4] = b"FWL2";
 pub const SLOTS: u32 = 2048;
 pub const HEADER_LEN: u64 = 24;
 
+static PAUSED: AtomicBool = AtomicBool::new(false);
 static LIMITER: Mutex<Limiter> = Mutex::new(Limiter::new());
 static RECORDER: LazyLock<Mutex<Option<Recorder>>> = LazyLock::new(|| Mutex::new(Recorder::open()));
 
@@ -76,6 +82,10 @@ fn write_at(file: &File, data: &[u8], offset: u64) {
     let _ = file.seek_write(data, offset);
 }
 
+fn log_path() -> PathBuf {
+    shared_dir().join(format!("framewarden-{}", std::process::id()))
+}
+
 struct Recorder {
     file: File,
     last: Option<Instant>,
@@ -84,7 +94,12 @@ struct Recorder {
 
 impl Recorder {
     fn open() -> Option<Recorder> {
-        let file = File::create(shared_dir().join(format!("framewarden-{}", std::process::id()))).ok()?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        // Windows: keep the log in the file cache instead of writing it to disk.
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::attributes(&mut options, 0x100 /* FILE_ATTRIBUTE_TEMPORARY */);
+        let file = options.open(log_path()).ok()?;
         file.set_len(HEADER_LEN + SLOTS as u64 * 4).ok()?;
         let mut header = [0u8; 8];
         header[..4].copy_from_slice(MAGIC);
@@ -162,41 +177,69 @@ impl Limiter {
         Some(deadline)
     }
 
-    fn wait(&mut self) {
-        let Some(deadline) = self.next_deadline(Instant::now()) else { return };
-        if let Some(sleep) = deadline.saturating_duration_since(Instant::now()).checked_sub(SPIN) {
-            thread::sleep(sleep);
-        }
-        while Instant::now() < deadline {
-            std::hint::spin_loop();
-        }
-    }
-
     fn driver_limits(&self) -> bool {
         self.driver_at.is_some_and(|t| t.elapsed() < DRIVER_HOLD)
+    }
+}
+
+/// Sleeps, then spins, until the deadline. Runs without any lock held, so
+/// other threads of the game (Anti-Lag calls, a second swap chain) never wait
+/// for it.
+fn wait_until(deadline: Option<Instant>) {
+    let Some(deadline) = deadline else { return };
+    if let Some(sleep) = deadline.saturating_duration_since(Instant::now()).checked_sub(SPIN) {
+        thread::sleep(sleep);
+    }
+    while Instant::now() < deadline {
+        std::hint::spin_loop();
     }
 }
 
 /// Runs one present of the game: waits before or after it as configured, and
 /// logs the frame for the app's live graph.
 pub fn present<R>(present: impl FnOnce() -> R) -> R {
-    let (early, own_limit) = {
+    let (early, own_limit, early_deadline) = {
         let mut limiter = lock(&LIMITER);
         limiter.refresh();
         let own_limit = !limiter.driver_limits();
-        if limiter.early && own_limit {
-            limiter.wait();
-        }
-        (limiter.early, own_limit)
+        let early = limiter.early;
+        let deadline = if early && own_limit { limiter.next_deadline(Instant::now()) } else { None };
+        (early, own_limit, deadline)
     };
+    wait_until(early_deadline);
     if let Some(recorder) = lock(&RECORDER).as_mut() {
+        if PAUSED.swap(false, Ordering::Relaxed) {
+            recorder.last = None;
+        }
         recorder.frame();
     }
     let result = present();
     if !early && own_limit {
-        lock(&LIMITER).wait();
+        let deadline = lock(&LIMITER).next_deadline(Instant::now());
+        wait_until(deadline);
     }
     result
+}
+
+/// Called for presents that are let through without limiting (Windows: while
+/// the game is in the background), so the pause does not show up as one huge
+/// frame in the graph once the game is limited again.
+pub fn pause() {
+    // Only a flag: the log itself is not created for programs that never get limited.
+    PAUSED.store(true, Ordering::Relaxed);
+}
+
+/// Whether another copy of this crate in the same process, the Vulkan layer,
+/// logs this process's frames right now. Meant for the hook DLL before it
+/// logs anything itself.
+pub fn logged_by_other() -> bool {
+    use std::io::Read;
+    let mut header = [0u8; HEADER_LEN as usize];
+    if File::open(log_path()).and_then(|mut f| f.read_exact(&mut header)).is_err() || &header[..4] != MAGIC {
+        return false;
+    }
+    let last = u64::from_le_bytes(header[16..24].try_into().unwrap_or_default());
+    unix_millis().saturating_sub(last) <= FRESH_MS
 }
 
 /// Called when the game hands its frame rate to a driver-side limiter (AMD

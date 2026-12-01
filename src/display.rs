@@ -1,6 +1,6 @@
-//! Detects the main display's refresh rate and VRR policy (KDE Plasma via kscreen-doctor).
-
-use std::process::Command;
+//! Detects the main display's refresh rate, and on KDE Plasma its VRR policy
+//! (via kscreen-doctor). Windows reports the refresh rate of the primary
+//! display but not whether VRR is on.
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Display {
@@ -23,18 +23,34 @@ impl Display {
     }
 }
 
+#[cfg(unix)]
 pub fn detect() -> Option<Display> {
-    let out = Command::new("kscreen-doctor").arg("-j").output().ok()?;
+    let out = std::process::Command::new("kscreen-doctor").arg("-j").output().ok()?;
     parse(&String::from_utf8_lossy(&out.stdout))
 }
 
+#[cfg(windows)]
+pub fn detect() -> Option<Display> {
+    use windows_sys::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+    let mut mode: DEVMODEW = unsafe { std::mem::zeroed() };
+    mode.dmSize = size_of::<DEVMODEW>() as u16;
+    if unsafe { EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut mode) } == 0 {
+        return None;
+    }
+    // 0 and 1 stand for the hardware's default rate.
+    let hz = mode.dmDisplayFrequency;
+    (hz > 1).then(|| Display { name: "Main display".to_owned(), refresh: hz as f64, vrr: None })
+}
+
+#[cfg_attr(windows, allow(dead_code))]
 fn parse(json: &str) -> Option<Display> {
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
     let outputs = v.get("outputs")?.as_array()?;
     let main = outputs
         .iter()
         .filter(|o| o["enabled"].as_bool() == Some(true))
-        .min_by_key(|o| o["priority"].as_u64().unwrap_or(u64::MAX))?;
+        // Priority 1 is the primary display; 0 means none was set.
+        .min_by_key(|o| o["priority"].as_u64().filter(|p| *p > 0).unwrap_or(u64::MAX))?;
     let mode_id = main.get("currentModeId")?;
     let refresh = main["modes"]
         .as_array()?
@@ -61,5 +77,14 @@ mod tests {
         assert_eq!(d.hz(), 180);
         assert_eq!(d.vrr, Some(true));
         assert_eq!(d.vrr_cap(), 171);
+    }
+
+    #[test]
+    fn priority_zero_is_not_primary() {
+        let json = r#"{"outputs":[
+            {"name":"HDMI-1","enabled":true,"priority":0,"currentModeId":"a","modes":[{"id":"a","refreshRate":60.0}]},
+            {"name":"DP-1","enabled":true,"priority":1,"currentModeId":"b","modes":[{"id":"b","refreshRate":144.0}]}
+        ]}"#;
+        assert_eq!(parse(json).unwrap().name, "DP-1");
     }
 }

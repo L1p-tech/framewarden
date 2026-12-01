@@ -1,5 +1,5 @@
-//! Reads the live frame intervals that Framewarden's Vulkan layer and dxgi.dll
-//! log. The file format is documented in pacing/src/lib.rs.
+//! Reads the live frame intervals that Framewarden's Vulkan layer and its
+//! Windows hook DLL log. The file format is documented in pacing/src/lib.rs.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ const STALE: Duration = Duration::from_secs(600);
 /// Length of the live graph.
 pub const WINDOW_MS: f64 = 5000.0;
 
-/// Where the layer and the dxgi.dll put their logs, next to the control file.
+/// Where the layer and the hook DLL put their logs, next to the control file.
 pub fn dir() -> PathBuf {
     if cfg!(windows) { std::env::temp_dir() } else { PathBuf::from("/dev/shm") }
 }
@@ -72,14 +72,21 @@ pub fn read(path: &Path) -> Option<Vec<f64>> {
     if age(last) > FRESH {
         return None;
     }
-    let mut frames = frames;
-    let mut total = 0.0;
-    let keep = frames.iter().rev().take_while(|ft| {
-        total += **ft;
-        total <= WINDOW_MS
-    }).count();
-    frames.drain(..frames.len() - keep);
+    let frames = last_ms(&frames, WINDOW_MS).to_vec();
     (!frames.is_empty()).then_some(frames)
+}
+
+/// The newest frames that cover `ms`, oldest first. Includes the frame that
+/// crosses the limit, so a single long hitch is kept instead of leaving
+/// nothing.
+pub fn last_ms(frames: &[f64], ms: f64) -> &[f64] {
+    let mut total = 0.0;
+    let mut start = frames.len();
+    while start > 0 && total < ms {
+        start -= 1;
+        total += frames[start];
+    }
+    &frames[start..]
 }
 
 /// Time of the last frame and the logged frame times in ms, oldest first.
@@ -123,6 +130,13 @@ mod tests {
         let data = file(4, &[1_000_000, 2_000_000, 3_000_000, 4_000_000, 5_000_000, 6_000_000]);
         let at = UNIX_EPOCH + Duration::from_millis(1_700_000_000_000);
         assert_eq!(parse(&data), Some((at, vec![3.0, 4.0, 5.0, 6.0])));
+    }
+
+    #[test]
+    fn window_keeps_a_long_hitch() {
+        assert_eq!(last_ms(&[10.0, 10.0, 10.0], 15.0), &[10.0, 10.0]);
+        assert_eq!(last_ms(&[10.0, 800.0], 500.0), &[800.0]);
+        assert_eq!(last_ms(&[], 500.0), &[] as &[f64]);
     }
 
     #[test]
