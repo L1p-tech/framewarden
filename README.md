@@ -62,7 +62,7 @@ This installs the app and the layer system-wide. `lib32-framewarden-git` adds th
 
 Download `framewarden-<version>-windows-x64-setup.exe` from the [latest release](https://github.com/L1p-tech/framewarden/releases/latest) and run it. It installs for the current user only and needs no admin rights. By default Framewarden starts minimized when you sign in, so it is ready whenever a game starts. Remove it in *Settings → Apps*. Your settings are kept.
 
-If you prefer no installer, `framewarden-<version>-windows-x64.zip` holds the same two files. Keep `framewarden_hook.dll` next to `framewarden.exe`.
+If you prefer no installer, `framewarden-<version>-windows-x64.zip` holds the same files. Keep `framewarden_hook.dll` and `framewarden_layer.dll` next to `framewarden.exe`.
 
 > Windows may warn about an unknown publisher, because the files are not code-signed. Choose *More info → Run anyway*.
 
@@ -82,7 +82,7 @@ The app shows the exact launch option to copy, including the MangoHud part if th
 ### Windows
 
 1. **Keep Framewarden running**, minimized is fine.
-2. **Start the game.** Vulkan games get the limit from Framewarden's Vulkan layer as soon as they draw frames. Direct3D 11 and 12 games get it about 10 seconds after their window comes to the front. Nothing needs to be set up per game.
+2. **Start the game.** Vulkan games get the limit from Framewarden's Vulkan layer as soon as they draw frames. 64-bit Direct3D 10, 11 and 12 games get it about 10 seconds after their window comes to the front. Nothing needs to be set up per game.
 3. **Pick a limit** in the app or with the hotkeys. The FPS overlay shows over the game in borderless or windowed mode, not in exclusive fullscreen.
 
 The Vulkan layer is registered for every Vulkan program of your user, so it sees every game without a start option. It only limits while its own window is in front, and in a game where it finds anti-cheat (EAC, BattlEye, Vanguard and others) it switches itself off at startup. 32-bit games are not supported on Windows yet.
@@ -120,7 +120,7 @@ framewarden --fps-down
 | Windows 11: Vulkan games (Bloodborne PC port), AMD GPUs | ✅ Tested |
 | Windows 11: Direct3D 11 games (Hollow Knight), AMD GPUs | ✅ Tested |
 | Windows: Direct3D 12 and 10 games, NVIDIA | ❔ Untested |
-| Windows: 32-bit games, Vulkan and OpenGL games | ❌ Not limited yet |
+| Windows: 32-bit games, OpenGL games | ❌ Not limited yet |
 | Native OpenGL games on Linux | ❌ Not limited |
 
 ## How it works
@@ -138,7 +138,7 @@ flowchart LR
 - **The layer only turns on** for games started with `FRAMEWARDEN=1`. Everything else runs untouched.
 - **Settings** are stored in `~/.config/framewarden`. MangoHud logs, if you use the overlay, go to `~/.local/share/framewarden/logs`.
 
-On Windows the same pacing code (`pacing/`) runs in two places. The app registers its Vulkan layer (`framewarden_layer.dll`) in `HKCU\Software\Khronos\Vulkan\ImplicitLayers`, so every Vulkan program loads it; it limits only while its own window is in front and not in games with anti-cheat. For Direct3D 11 and 12 games the app waits until the game in front has settled for 10 seconds, then loads `framewarden_hook.dll` into it, which wraps the swap chain's `Present` and `Present1`. The control file and the frame logs live in `%TEMP%`, settings in `%APPDATA%\framewarden`. To keep Framewarden out of one Vulkan program, set `DISABLE_FRAMEWARDEN=1` for it.
+On Windows the same pacing code (`pacing/`) runs in two places. The app registers its Vulkan layer (`framewarden_layer.dll`) in `HKCU\Software\Khronos\Vulkan\ImplicitLayers`, so every Vulkan program loads it; it limits only while its own window is in front and not in games with anti-cheat. For Direct3D 10, 11 and 12 games the app waits until the game in front has settled for 10 seconds, then loads `framewarden_hook.dll` into it, which wraps the swap chain's `Present` and `Present1`. The control file and the frame logs live in `%TEMP%`, settings in `%APPDATA%\framewarden`. To keep Framewarden out of one Vulkan program, set `DISABLE_FRAMEWARDEN=1` for it.
 
 ## Build from source
 
@@ -151,7 +151,7 @@ cargo test --workspace
 
 Keep `libframewarden_layer.so` next to the `framewarden` binary. The app installs the layer manifest itself on start. It also finds the 32-bit layer in `lib32/` next to the binary or in the i686 target directory.
 
-**Windows:** with Rust and the Visual Studio Build Tools (MSVC), `cargo build --release --workspace` builds `framewarden.exe` and `framewarden_hook.dll`. `packaging/windows/framewarden.iss` builds the installer with Inno Setup 6.
+**Windows:** with Rust and the Visual Studio Build Tools (MSVC), `cargo build --release --workspace` builds `framewarden.exe`, `framewarden_hook.dll` and `framewarden_layer.dll`. `packaging/windows/framewarden.iss` builds the installer with Inno Setup 6.
 
 **Portable archive:** `packaging/portable/build.sh` builds a release archive inside the Steam Runtime "sniper" SDK (needs Docker), so it runs on older distributions. The output goes to `dist/`.
 

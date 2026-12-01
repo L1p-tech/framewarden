@@ -37,7 +37,7 @@ Name: "autostart"; Description: "Start Framewarden minimized when I sign in"
 
 [Files]
 Source: "{#SourceDir}\framewarden.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SourceDir}\framewarden_hook.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\framewarden_hook.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete
 Source: "{#SourceDir}\framewarden_layer.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete
 Source: "..\..\assets\framewarden.ico"; DestDir: "{app}"
 Source: "..\..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"

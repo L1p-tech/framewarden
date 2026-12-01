@@ -1,5 +1,5 @@
 //! Finds the game that currently runs with Framewarden's Vulkan layer or
-//! dxgi.dll.
+//! Windows hook DLL.
 
 use crate::live;
 

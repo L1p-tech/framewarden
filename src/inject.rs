@@ -1,15 +1,16 @@
 //! Windows: finds the game in the foreground and loads Framewarden's hook DLL
-//! (hook/) into it, unless the game shows signs of anti-cheat.
+//! (hook/) into it, unless the game shows signs of anti-cheat or is one of
+//! the known programs that draw with Direct3D but are not games (known.rs).
 
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_BAD_LENGTH, FILETIME, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE,
+    CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx};
@@ -24,22 +25,8 @@ const HOOK_DLL: &str = "framewarden_hook.dll";
 /// A game is left alone for this long after it started.
 const SETTLE: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Programs that draw with Direct3D but are not games.
-const NOT_GAMES: &[&str] = &[
-    "framewarden.exe", "explorer.exe", "steam.exe", "steamwebhelper.exe", "discord.exe", "vesktop.exe", "spotify.exe",
-    "chrome.exe", "msedge.exe", "firefox.exe", "zen.exe", "brave.exe", "opera.exe", "vivaldi.exe", "obs64.exe",
-    "epicgameslauncher.exe", "eadesktop.exe", "galaxyclient.exe", "battle.net.exe", "ubisoftconnect.exe", "capy.exe",
-    "code.exe", "wezterm-gui.exe", "windowsterminal.exe", "searchhost.exe", "startmenuexperiencehost.exe",
-    "textinputhost.exe", "applicationframehost.exe", "shellexperiencehost.exe", "systemsettings.exe",
-];
 /// Modules that show a game is drawn with Direct3D 10, 11 or 12.
 const D3D_MODULES: &[&str] = &["d3d11.dll", "d3d12.dll", "d3d10.dll", "d3d10_1.dll"];
-/// Parts of module and folder names that point to anti-cheat.
-const ANTI_CHEAT: &[&str] = &[
-    "easyanticheat", "battleye", "beclient", "eaanticheat", "vgk", "vanguard", "xigncode", "gameguard", "npgg",
-    "anticheatexpert", "mhyprot", "faceit", "denuvo anti-cheat",
-];
-
 pub enum Found {
     /// A game the hook can go into.
     Game { pid: u32, name: String },
@@ -60,13 +47,27 @@ fn open(pid: u32, access: u32) -> Option<Process> {
     (!handle.is_null()).then_some(Process(handle))
 }
 
+/// A module snapshot of a process. Includes the 32-bit modules of 32-bit
+/// games. Windows may refuse one while the process loads modules, so that is
+/// tried a few times.
+pub fn module_snapshot(pid: u32) -> Option<HANDLE> {
+    for _ in 0..5 {
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) };
+        if !snapshot.is_null() && snapshot != INVALID_HANDLE_VALUE {
+            return Some(snapshot);
+        }
+        if unsafe { GetLastError() } != ERROR_BAD_LENGTH {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    None
+}
+
 /// Lower-case module names and the executable's path, or None when the
 /// process cannot be inspected (elevated games, for example).
 fn modules(pid: u32) -> Option<(Vec<String>, PathBuf)> {
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, pid) };
-    if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
-        return None;
-    }
+    let snapshot = module_snapshot(pid)?;
     let _guard = Process(snapshot);
     let mut entry = MODULEENTRY32W { dwSize: size_of::<MODULEENTRY32W>() as u32, ..unsafe { std::mem::zeroed() } };
     let mut names = Vec::new();
@@ -83,17 +84,28 @@ fn modules(pid: u32) -> Option<(Vec<String>, PathBuf)> {
     Some((names, exe))
 }
 
-/// How long a process has been running.
-fn uptime(pid: u32) -> Option<std::time::Duration> {
+fn ticks(t: FILETIME) -> u64 {
+    (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64
+}
+
+/// When a process started, in 100 ns steps. Together with the pid it names a
+/// process for good, since Windows reuses pids of ended processes.
+pub fn started(pid: u32) -> Option<u64> {
     let p = open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
     let (mut created, mut exited, mut kernel, mut user) = unsafe { std::mem::zeroed::<(FILETIME, FILETIME, FILETIME, FILETIME)>() };
     if unsafe { GetProcessTimes(p.0, &mut created, &mut exited, &mut kernel, &mut user) } == 0 {
         return None;
     }
+    // A process that ended but still has open handles reports an exit time.
+    (ticks(exited) == 0).then(|| ticks(created))
+}
+
+/// How long a process has been running.
+fn uptime(pid: u32) -> Option<std::time::Duration> {
+    let created = started(pid)?;
     let mut now = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
     unsafe { GetSystemTimeAsFileTime(&mut now) };
-    let ticks = |t: FILETIME| (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64;
-    Some(std::time::Duration::from_nanos(ticks(now).saturating_sub(ticks(created)) * 100))
+    Some(std::time::Duration::from_nanos(ticks(now).saturating_sub(created) * 100))
 }
 
 fn is_32bit(pid: u32) -> bool {
@@ -101,23 +113,6 @@ fn is_32bit(pid: u32) -> bool {
     let mut wow64 = 0;
     let ok = unsafe { IsWow64Process(p.0, &mut wow64) };
     ok != 0 && wow64 != 0
-}
-
-/// Anti-cheat among the loaded modules or in the game's folder.
-fn anti_cheat(modules: &[String], exe: &Path) -> Option<String> {
-    let hit = |name: &str| ANTI_CHEAT.iter().find(|ac| name.to_lowercase().contains(*ac)).map(|ac| ac.to_string());
-    if let Some(ac) = modules.iter().find_map(|m| hit(m)) {
-        return Some(ac);
-    }
-    // Unreal games keep the executable in <Game>/Binaries/Win64, anti-cheat
-    // folders sit in the game's root four levels up; the store's library folder that
-    // holds all games is never searched.
-    const LIBRARIES: &[&str] = &["common", "steamapps", "epic games", "games", "program files", "program files (x86)"];
-    exe.ancestors()
-        .skip(1)
-        .take(4)
-        .take_while(|dir| dir.file_name().is_some_and(|n| !LIBRARIES.contains(&n.to_string_lossy().to_lowercase().as_str())))
-        .find_map(|dir| std::fs::read_dir(dir).ok()?.flatten().find_map(|e| hit(&e.file_name().to_string_lossy())))
 }
 
 /// The process of the window in front, if it looks like a Direct3D game.
@@ -130,7 +125,10 @@ pub fn foreground_game() -> Option<Found> {
     }
     let (modules, exe) = modules(pid)?;
     let name = exe.file_name()?.to_string_lossy().into_owned();
-    if NOT_GAMES.contains(&name.to_lowercase().as_str()) || !modules.iter().any(|m| D3D_MODULES.contains(&m.as_str())) {
+    if !modules.iter().any(|m| D3D_MODULES.contains(&m.as_str()))
+        || crate::known::not_a_game(&name.to_lowercase(), &modules)
+        || crate::game::is_helper(&name)
+    {
         return None;
     }
     if modules.iter().any(|m| m == HOOK_DLL) {
@@ -148,7 +146,7 @@ pub fn foreground_game() -> Option<Found> {
     if crate::live::presenting().iter().any(|(_, log)| crate::live::pid(log) == Some(pid)) {
         return None;
     }
-    if let Some(ac) = anti_cheat(&modules, &exe) {
+    if let Some(ac) = crate::known::anti_cheat(&modules, &exe) {
         return Some(Found::Skipped { pid, name, reason: format!("Anti-cheat found ({ac}), so Framewarden stays out of this game.") });
     }
     Some(Found::Game { pid, name })
@@ -189,31 +187,16 @@ pub fn inject(pid: u32) -> Result<(), String> {
                 timed_out = true;
                 return Err("The game took too long to load Framewarden.".to_owned());
             }
+            // The exit code holds only the lower half of the DLL's address,
+            // which can be 0; the module list tells for sure.
             let mut code = 0;
             GetExitCodeThread(thread.0, &mut code);
-            if code == 0 { Err("The game did not load Framewarden.".to_owned()) } else { Ok(()) }
+            let loaded = code != 0 || modules(pid).is_some_and(|(m, _)| m.iter().any(|m| m == HOOK_DLL));
+            if loaded { Ok(()) } else { Err("The game did not load Framewarden.".to_owned()) }
         })();
         if !timed_out {
             VirtualFreeEx(process.0, remote, 0, MEM_RELEASE);
         }
         result
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn spots_anti_cheat_by_module_and_folder() {
-        assert_eq!(anti_cheat(&["easyanticheat_eos.dll".to_owned()], Path::new("C:\\x\\game.exe")).as_deref(), Some("easyanticheat"));
-        let dir = std::env::temp_dir().join(format!("framewarden-ac-test-{}", std::process::id()));
-        let bin = dir.join("Game").join("Binaries").join("Win64");
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::create_dir_all(dir.join("EasyAntiCheat")).unwrap();
-        assert_eq!(anti_cheat(&[], &bin.join("Game-Win64-Shipping.exe")).as_deref(), Some("easyanticheat"));
-        std::fs::remove_dir_all(dir.join("EasyAntiCheat")).unwrap();
-        assert_eq!(anti_cheat(&["d3d11.dll".to_owned()], &bin.join("Game-Win64-Shipping.exe")), None);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }
