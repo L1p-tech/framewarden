@@ -7,36 +7,59 @@
 //! redirects the matching entries of its vtable. Vtables are shared by every
 //! swap chain of a class, so the game's swap chains, which already exist, are
 //! covered at once.
+//!
+//! D3D11CreateDeviceAndSwapChain and D3D12CreateDevice are looked up at run
+//! time instead of being imported: an import of d3d12.dll would make Windows
+//! load it into every game along with this DLL, and then every game would look
+//! like a Direct3D 12 one.
 #![cfg(all(windows, target_arch = "x86_64"))]
 
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
-use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
-use windows::Win32::Graphics::Direct3D11::{D3D11_CREATE_DEVICE_FLAG, D3D11_SDK_VERSION, D3D11CreateDeviceAndSwapChain};
-use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_QUEUE_DESC, D3D12CreateDevice, ID3D12CommandQueue, ID3D12Device};
+use windows::Win32::Foundation::{CloseHandle, HMODULE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0};
+use windows::Win32::Graphics::Direct3D11::D3D11_SDK_VERSION;
+use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_QUEUE_DESC, ID3D12CommandQueue, ID3D12Device};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_MODE_DESC, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_SWAP_CHAIN_DESC, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIFactory2, IDXGISwapChain,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIFactory2, IDXGISwapChain, IDXGISwapChain1,
 };
 use windows::Win32::System::LibraryLoader::{
-    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleHandleExW, GetModuleHandleW,
+    DisableThreadLibraryCalls, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleHandleExW,
+    GetModuleHandleW, GetProcAddress, LoadLibraryW,
 };
 use windows::Win32::System::Memory::{PAGE_PROTECTION_FLAGS, PAGE_READWRITE, VirtualProtect};
 use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
+use windows::Win32::System::Threading::{CreateThread, THREAD_CREATION_FLAGS};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, MSG, RegisterClassW, TranslateMessage, WINDOW_EX_STYLE,
     WNDCLASSW, WS_OVERLAPPED,
 };
-use windows::core::{BOOL, HRESULT, IUnknown, Interface, PCWSTR, w};
+use windows::core::{BOOL, GUID, HRESULT, IUnknown, Interface, PCSTR, PCWSTR, s, w};
 
 type Unknown = *mut c_void;
 type Present = unsafe extern "system" fn(Unknown, u32, u32) -> HRESULT;
 type Present1 = unsafe extern "system" fn(Unknown, u32, u32, *const c_void) -> HRESULT;
+type D3D11CreateDeviceAndSwapChain = unsafe extern "system" fn(
+    Unknown,
+    D3D_DRIVER_TYPE,
+    HMODULE,
+    u32,
+    *const D3D_FEATURE_LEVEL,
+    u32,
+    u32,
+    *const DXGI_SWAP_CHAIN_DESC,
+    *mut Unknown,
+    *mut Unknown,
+    *mut D3D_FEATURE_LEVEL,
+    *mut Unknown,
+) -> HRESULT;
+type D3D12CreateDevice = unsafe extern "system" fn(Unknown, D3D_FEATURE_LEVEL, *const GUID, *mut Unknown) -> HRESULT;
 
 /// Vtable slots, counted from IUnknown.
 const SWAP_CHAIN_PRESENT: usize = 8;
@@ -75,11 +98,22 @@ fn log(what: &str) {
 
 #[unsafe(no_mangle)]
 #[allow(non_snake_case)]
-extern "system" fn DllMain(_module: HMODULE, reason: u32, _reserved: *mut c_void) -> BOOL {
+extern "system" fn DllMain(module: HMODULE, reason: u32, _reserved: *mut c_void) -> BOOL {
     if reason == DLL_PROCESS_ATTACH {
         std::hint::black_box(&MARKER);
-        // Loader lock is held here; the hooks are set up on a thread of our own.
-        std::thread::spawn(|| unsafe { install() });
+        // Loader lock is held here, so the hooks are set up on a thread of our
+        // own, started with the plain system call: Rust's thread setup does
+        // more than is safe under the loader lock.
+        extern "system" fn start(_: *mut c_void) -> u32 {
+            unsafe { install() };
+            0
+        }
+        unsafe {
+            let _ = DisableThreadLibraryCalls(module);
+            if let Ok(thread) = CreateThread(None, 0, Some(start), None, THREAD_CREATION_FLAGS(0), None) {
+                let _ = CloseHandle(thread);
+            }
+        }
     }
     BOOL(1)
 }
@@ -98,11 +132,18 @@ unsafe fn pin() -> bool {
     }
 }
 
+/// A function of a DLL the game already loaded.
+unsafe fn loaded_function(dll: PCWSTR, name: PCSTR) -> Option<unsafe extern "system" fn() -> isize> {
+    unsafe { GetProcAddress(GetModuleHandleW(dll).ok()?, name) }
+}
+
 unsafe fn install() {
     log("loaded");
     // A Vulkan game already gets its limit from the layer, which logs its
-    // frames; a second writer would mix up one log.
-    if unsafe { GetModuleHandleW(w!("framewarden_layer.dll")).is_ok() } {
+    // frames; a second writer would mix up one log. Programs that only asked
+    // Vulkan about the GPU at start have the layer loaded too, but it logs
+    // nothing there.
+    if unsafe { GetModuleHandleW(w!("framewarden_layer.dll")).is_ok() } && framewarden_pacing::logged_by_other() {
         log("the Vulkan layer is in charge, not hooking");
         return;
     }
@@ -134,21 +175,29 @@ unsafe fn install() {
             return;
         };
         // A Direct3D 12 probe finds the same swap chain class as a Direct3D 11
-        // one; it is used when the game has Direct3D 12 loaded anyway.
-        let probe = if GetModuleHandleW(w!("d3d12.dll")).is_ok() {
+        // one; it is used when the game has Direct3D 12 loaded anyway. When it
+        // fails (old GPU or driver), the Direct3D 11 probe is tried.
+        let mut probe = None;
+        if GetModuleHandleW(w!("d3d12.dll")).is_ok() {
             log("probing Direct3D 12");
-            hook_d3d12(hwnd)
-        } else {
+            probe = hook_d3d12(hwnd);
+        }
+        if probe.is_none() {
             log("probing Direct3D 11");
-            hook_d3d11(hwnd)
-        };
+            probe = hook_d3d11(hwnd);
+        }
+        if probe.is_none() {
+            log("no probe worked, not hooking");
+            return;
+        }
         log("hooks ready");
         // Overlays such as Steam's may remember the probe's swap chain; it
         // crashed Hollow Knight when it was released. So the probe and its
         // window stay alive, and this thread answers the window's messages.
         let _probe = probe;
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        // GetMessageW returns -1 on errors, which would loop forever here.
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -167,41 +216,61 @@ unsafe fn hook_d3d11(hwnd: HWND) -> Option<IUnknown> {
         SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
         ..Default::default()
     };
-    let mut swap_chain: Option<IDXGISwapChain> = None;
+    // Direct3D 10 games may not have d3d11.dll loaded yet; it is a system DLL.
+    let create = unsafe { loaded_function(w!("d3d11.dll"), s!("D3D11CreateDeviceAndSwapChain")) }.or_else(|| unsafe {
+        let module = LoadLibraryW(w!("d3d11.dll")).ok()?;
+        GetProcAddress(module, s!("D3D11CreateDeviceAndSwapChain"))
+    });
+    let Some(create) = create else {
+        log("no Direct3D 11 probe: D3D11CreateDeviceAndSwapChain not found");
+        return None;
+    };
+    let create = unsafe { std::mem::transmute::<_, D3D11CreateDeviceAndSwapChain>(create) };
+    let mut raw: Unknown = std::ptr::null_mut();
     let created = unsafe {
-        D3D11CreateDeviceAndSwapChain(
-            None,
+        create(
+            std::ptr::null_mut(),
             D3D_DRIVER_TYPE_HARDWARE,
             HMODULE::default(),
-            D3D11_CREATE_DEVICE_FLAG(0),
-            None,
+            0,
+            std::ptr::null_mut(),
+            0,
             D3D11_SDK_VERSION,
-            Some(&desc),
-            Some(&mut swap_chain),
-            None,
-            None,
-            None,
+            &desc,
+            &mut raw,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
         )
     };
-    if created.is_ok()
-        && let Some(sc) = swap_chain
-    {
-        unsafe { hook_swap_chain(sc.as_raw()) };
-        return sc.cast().ok();
+    if created.is_err() || raw.is_null() {
+        log(&format!("no Direct3D 11 probe: {created:?}"));
+        return None;
     }
-    log(&format!("no Direct3D 11 probe: {created:?}"));
-    None
+    let swap_chain = unsafe { IDXGISwapChain::from_raw(raw) };
+    unsafe { hook_swap_chain(&swap_chain) };
+    swap_chain.cast().ok()
 }
 
 /// Swap chains of Direct3D 12 games. Returns the probe, to be kept.
 unsafe fn hook_d3d12(hwnd: HWND) -> Option<IUnknown> {
     unsafe {
-        let mut device: Option<ID3D12Device> = None;
-        if let Err(e) = D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device) {
-            log(&format!("no Direct3D 12 probe: {e:?}"));
+        let Some(create) = loaded_function(w!("d3d12.dll"), s!("D3D12CreateDevice")) else {
+            log("no Direct3D 12 probe: D3D12CreateDevice not found");
+            return None;
+        };
+        let create = std::mem::transmute::<_, D3D12CreateDevice>(create);
+        let mut raw: Unknown = std::ptr::null_mut();
+        let created = create(std::ptr::null_mut(), D3D_FEATURE_LEVEL_11_0, &ID3D12Device::IID, &mut raw);
+        if created.is_err() || raw.is_null() {
+            log(&format!("no Direct3D 12 probe: {created:?}"));
             return None;
         }
-        let queue = device?.CreateCommandQueue::<ID3D12CommandQueue>(&D3D12_COMMAND_QUEUE_DESC::default()).ok()?;
+        let device = ID3D12Device::from_raw(raw);
+        let Ok(queue) = device.CreateCommandQueue::<ID3D12CommandQueue>(&D3D12_COMMAND_QUEUE_DESC::default()) else {
+            log("no Direct3D 12 probe: no command queue");
+            return None;
+        };
         let factory = CreateDXGIFactory2::<IDXGIFactory2>(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: 64,
@@ -213,16 +282,25 @@ unsafe fn hook_d3d12(hwnd: HWND) -> Option<IUnknown> {
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
             ..Default::default()
         };
-        let sc = factory.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).ok()?;
-        hook_swap_chain(sc.as_raw());
+        let sc = match factory.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None) {
+            Ok(sc) => sc,
+            Err(e) => {
+                log(&format!("no Direct3D 12 probe: {e:?}"));
+                return None;
+            }
+        };
+        hook_swap_chain(&sc.cast().ok()?);
         sc.cast().ok()
     }
 }
 
-unsafe fn hook_swap_chain(swap_chain: Unknown) {
+unsafe fn hook_swap_chain(swap_chain: &IDXGISwapChain) {
     unsafe {
-        patch(swap_chain, SWAP_CHAIN_PRESENT, present as Present as usize);
-        patch(swap_chain, SWAP_CHAIN1_PRESENT1, present1 as Present1 as usize);
+        patch(swap_chain.as_raw(), SWAP_CHAIN_PRESENT, present as Present as usize);
+        // Present1 exists only on IDXGISwapChain1, whose vtable is longer.
+        if let Ok(sc1) = swap_chain.cast::<IDXGISwapChain1>() {
+            patch(sc1.as_raw(), SWAP_CHAIN1_PRESENT1, present1 as Present1 as usize);
+        }
     }
 }
 
@@ -231,7 +309,7 @@ unsafe fn patch(object: Unknown, slot: usize, hook: usize) {
     let vtable = unsafe { *(object as *const *mut usize) };
     let entry = unsafe { vtable.add(slot) };
     let mut originals = lock(&ORIGINALS);
-    let current = unsafe { *entry };
+    let current = unsafe { AtomicUsize::from_ptr(entry) }.load(Ordering::Acquire);
     if current == hook || originals.contains_key(&(vtable as usize, slot)) {
         return;
     }
@@ -242,7 +320,8 @@ unsafe fn patch(object: Unknown, slot: usize, hook: usize) {
             originals.remove(&(vtable as usize, slot));
             return;
         }
-        *entry = hook;
+        // The game's render thread may read this entry right now.
+        AtomicUsize::from_ptr(entry).store(hook, Ordering::Release);
         let _ = VirtualProtect(entry as *const c_void, size_of::<usize>(), old, &mut old);
     }
 }

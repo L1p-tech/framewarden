@@ -2,10 +2,11 @@
 //! it only acts while its own process is in front, and it keeps away from
 //! games with anti-cheat. Games started with FRAMEWARDEN=1 are not needed here.
 
+use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, MAX_PATH};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_BAD_LENGTH, GetLastError, INVALID_HANDLE_VALUE, MAX_PATH};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32,
 };
@@ -13,36 +14,38 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
-/// Parts of module names that point to anti-cheat.
-const ANTI_CHEAT: &[&str] = &[
-    "easyanticheat", "battleye", "beclient", "eaanticheat", "vgk", "vanguard", "xigncode", "gameguard", "npgg",
-    "anticheatexpert", "mhyprot", "faceit", "denuvo anti-cheat",
-];
-/// Programs that use Vulkan for their own windows but are not games.
-const NOT_GAMES: &[&str] = &[
-    "framewarden.exe", "steam.exe", "steamwebhelper.exe", "discord.exe", "vesktop.exe", "spotify.exe", "chrome.exe", "msedge.exe",
-    "firefox.exe", "zen.exe", "brave.exe", "opera.exe", "vivaldi.exe", "obs64.exe", "epicgameslauncher.exe",
-    "eadesktop.exe", "galaxyclient.exe", "battle.net.exe", "ubisoftconnect.exe", "code.exe", "wezterm-gui.exe",
-    "windowsterminal.exe",
-];
+#[path = "../../src/known.rs"]
+mod known;
 
 /// The foreground check runs a few times per frame, so its result is kept this long.
 const POLL: Duration = Duration::from_millis(250);
 
 static IN_FRONT: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
-static EXE: LazyLock<String> = LazyLock::new(|| {
-    let mut buf = [0u16; MAX_PATH as usize];
+/// Full path of the program's executable.
+static EXE: LazyLock<PathBuf> = LazyLock::new(|| {
+    let mut buf = vec![0u16; MAX_PATH as usize * 4];
     let len = unsafe { GetModuleFileNameW(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
-    let path = String::from_utf16_lossy(&buf[..len.min(buf.len())]);
-    path.rsplit('\\').next().unwrap_or_default().to_lowercase()
+    PathBuf::from(String::from_utf16_lossy(&buf[..len.min(buf.len())]))
 });
+/// Lower-case file name of the program's executable.
+static EXE_NAME: LazyLock<String> =
+    LazyLock::new(|| EXE.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default());
 
-fn module_names() -> Vec<String> {
+/// Lower-case names of the modules loaded so far, or None when Windows gave
+/// no list. It may refuse one while modules load, so that is tried a few times.
+fn module_names() -> Option<Vec<String>> {
     let mut names = Vec::new();
     unsafe {
-        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetCurrentProcessId());
+        let mut snapshot = INVALID_HANDLE_VALUE;
+        for _ in 0..5 {
+            snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetCurrentProcessId());
+            if snapshot != INVALID_HANDLE_VALUE || GetLastError() != ERROR_BAD_LENGTH {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
         if snapshot == INVALID_HANDLE_VALUE {
-            return names;
+            return None;
         }
         let mut entry: MODULEENTRY32W = std::mem::zeroed();
         entry.dwSize = std::mem::size_of::<MODULEENTRY32W>() as u32;
@@ -54,12 +57,15 @@ fn module_names() -> Vec<String> {
         }
         CloseHandle(snapshot);
     }
-    names
+    Some(names)
 }
 
-/// The anti-cheat the process shows, while it starts up.
+/// The anti-cheat the process shows while it starts up, in its modules or in
+/// the game's folder. When the process cannot be inspected the layer stays
+/// out as well.
 pub fn anti_cheat() -> Option<String> {
-    module_names().into_iter().find(|m| ANTI_CHEAT.iter().any(|ac| m.contains(ac)))
+    let Some(modules) = module_names() else { return Some("unknown, no module list".to_owned()) };
+    known::anti_cheat(&modules, &EXE)
 }
 
 /// Whether the limit belongs to this process right now: it is the program in
@@ -76,7 +82,7 @@ pub fn wanted() -> bool {
     unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut pid) };
     let wanted = pid != 0
         && pid == unsafe { GetCurrentProcessId() }
-        && !NOT_GAMES.iter().any(|name| *name == EXE.as_str());
+        && !known::not_a_game(&EXE_NAME, &[]);
     *cached = Some((Instant::now(), wanted));
     wanted
 }

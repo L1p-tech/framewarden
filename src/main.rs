@@ -10,6 +10,8 @@ mod live;
 mod agent;
 #[cfg(windows)]
 mod inject;
+#[cfg(any(windows, test))]
+mod known;
 mod session;
 
 use std::collections::BTreeMap;
@@ -104,7 +106,8 @@ struct App {
     paths: Paths,
     settings: Settings,
     saved: Settings,
-    changed_at: Option<Instant>,
+    /// When the settings last changed while not saved yet, and to what.
+    changed_at: Option<(Instant, Settings)>,
     error: Option<String>,
     copied_at: Option<Instant>,
     show_settings: bool,
@@ -128,7 +131,7 @@ struct App {
     exe: String,
     live_stats_at: Instant,
     session: Option<session::Session>,
-    last_scan: Instant,
+    last_scan: Option<Instant>,
     /// Started with --minimized: minimize the window once it exists.
     minimize: bool,
     display: Option<display::Display>,
@@ -168,7 +171,7 @@ impl App {
             exe: std::env::current_exe().map_or_else(|_| "framewarden".to_owned(), |p| p.display().to_string()),
             live_stats_at: Instant::now(),
             session: None,
-            last_scan: Instant::now() - Duration::from_secs(10),
+            last_scan: None,
             minimize: false,
             display: display::detect(),
         };
@@ -181,7 +184,7 @@ impl App {
     }
 
     fn scan(&mut self) {
-        self.last_scan = Instant::now();
+        self.last_scan = Some(Instant::now());
         self.gpu_reading = self.gpu.as_ref().and_then(|g| g.read());
         self.live_file = live::find();
         self.adopt_external_change();
@@ -242,12 +245,17 @@ impl App {
         }
     }
 
-    fn save_if_due(&mut self) {
-        if self.settings != self.saved && self.changed_at.is_none() {
-            self.changed_at = Some(Instant::now());
+    /// Saves once the settings stayed the same for SAVE_DELAY, or right away
+    /// with `now` (when the window closes).
+    fn save_if_due(&mut self, now: bool) {
+        if self.settings == self.saved {
+            self.changed_at = None;
+            return;
         }
-        let Some(t) = self.changed_at else { return };
-        if t.elapsed() < SAVE_DELAY {
+        if self.changed_at.as_ref().is_none_or(|(_, pending)| *pending != self.settings) {
+            self.changed_at = Some((Instant::now(), self.settings.clone()));
+        }
+        if !now && self.changed_at.as_ref().is_some_and(|(t, _)| t.elapsed() < SAVE_DELAY) {
             return;
         }
         self.changed_at = None;
@@ -323,7 +331,7 @@ impl App {
                         .on_hover_text(if LINUX {
                             "Start a game with the Steam launch option from the settings."
                         } else {
-                            "Start a Direct3D 10, 11 or 12 game; Framewarden finds it when its window is in front."
+                            "Start a Vulkan or a 64-bit Direct3D 10, 11 or 12 game; Framewarden finds it when its window is in front."
                         });
                 }
             }
@@ -444,6 +452,7 @@ impl App {
 
             section(ui, "Presets");
             let mut presets: Vec<(u32, String, &str)> = [30, 40, 60, 90, 120, 144].iter().map(|p| (*p, p.to_string(), "")).collect();
+            // Labelled presets go first among equal values, so they survive dedup_by_key.
             if let Some(d) = &display {
                 let hz = d.hz();
                 presets.push((hz / 4, format!("{} (Hz/4)", hz / 4), "A quarter of the refresh rate: every frame stays on screen for exactly four refreshes"));
@@ -452,7 +461,8 @@ impl App {
                 presets.push((d.vrr_cap(), format!("{} (VRR)", d.vrr_cap()), "Just below the refresh rate so FreeSync never turns off"));
                 presets.push((hz, format!("{hz} (Hz)"), "Same as the refresh rate"));
             }
-            presets.sort_by_key(|p| p.0);
+            presets.retain(|p| config::FPS_RANGE.contains(&p.0));
+            presets.sort_by_key(|p| (p.0, p.2.is_empty()));
             presets.dedup_by_key(|p| p.0);
             ui.horizontal_wrapped(|ui| {
                 for (fps, label, hint) in &presets {
@@ -490,7 +500,7 @@ impl App {
                 let hint = if LINUX {
                     "Games you start with the launch option show up here with their FPS."
                 } else {
-                    "Games you play show up here with their FPS. Supports 64-bit Direct3D 10, 11 and 12 games."
+                    "Games you play show up here with their FPS. Supports Vulkan and 64-bit Direct3D 10, 11 and 12 games."
                 };
                 ui.label(RichText::new(hint).size(11.0).color(theme::DIM));
             }
@@ -650,8 +660,9 @@ impl App {
                 "The launch option loads Framewarden's Vulkan layer into the game. Online games with anti-cheat (EAC, BattlEye) \
                  may not allow that. Check the game's rules first; use at your own risk."
             } else {
-                "Framewarden loads its DLL into the game in front. It stays out of games where it finds anti-cheat \
-                 (EAC, BattlEye, Vanguard and others), but cannot spot every kind. Use it for single-player games, \
+                "Framewarden loads its DLL into the Direct3D game in front, and its Vulkan layer into every Vulkan \
+                 program. Both stay out of games where they find anti-cheat (EAC, BattlEye, Vanguard and others), \
+                 but cannot spot every kind. Use it for single-player games, \
                  at your own risk; online games may ban you."
             }).size(11.0).color(theme::DIM));
         });
@@ -665,12 +676,12 @@ impl eframe::App for App {
         if std::mem::take(&mut self.minimize) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         }
-        if self.last_scan.elapsed() >= Duration::from_secs(1) {
+        if self.last_scan.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
             self.scan();
         }
         #[cfg(windows)]
         self.sync_agent();
-        self.save_if_due();
+        self.save_if_due(false);
         // Keep polling for new logs and pending saves without burning CPU.
         ctx.request_repaint_after(Duration::from_millis(250));
     }
@@ -709,6 +720,11 @@ impl eframe::App for App {
         if self.live.is_some() && !self.show_settings {
             ctx.request_repaint_after(LIVE_REPAINT);
         }
+    }
+
+    /// A change made just before closing is saved too.
+    fn on_exit(&mut self) {
+        self.save_if_due(true);
     }
 }
 
@@ -776,6 +792,20 @@ fn already_running(minimized: bool) -> bool {
     true
 }
 
+/// Linux: two windows would overwrite each other's settings, so a second
+/// start ends. The lock is held by an open file until the process ends.
+#[cfg(unix)]
+fn already_running() -> bool {
+    let Some(path) = dirs::runtime_dir().or_else(dirs::config_dir).map(|d| d.join("framewarden.lock")) else { return false };
+    let Ok(file) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path) else { return false };
+    if let Err(std::fs::TryLockError::WouldBlock) = file.try_lock() {
+        eprintln!("Framewarden is already running.");
+        return true;
+    }
+    std::mem::forget(file);
+    false
+}
+
 fn main() -> eframe::Result {
     let arg = std::env::args().nth(1);
     let minimized = arg.as_deref() == Some("--minimized");
@@ -784,6 +814,10 @@ fn main() -> eframe::Result {
     }
     #[cfg(windows)]
     if already_running(minimized) {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    if already_running() {
         return Ok(());
     }
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/framewarden.png")).expect("embedded icon is a valid PNG");

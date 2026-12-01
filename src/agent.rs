@@ -4,7 +4,7 @@
 //! overlay: a small always-on-top window over the game that ignores the mouse
 //! and shows only while the game is in front.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -69,9 +69,9 @@ fn run(shared: &Shared) {
         *shared.error.lock().unwrap() = Some(format!("Another program already uses {}.", taken.join(", ")));
     }
     let mut settings = config::load(&paths.config_file);
-    let mut handled = HashSet::new();
-    let mut hooked_at = Instant::now() - HOOK_INTERVAL;
-    let mut drawn_at = Instant::now() - OVERLAY_INTERVAL;
+    let mut handled = Handled::default();
+    let mut hooked_at: Option<Instant> = None;
+    let mut drawn_at: Option<Instant> = None;
     loop {
         let mut msg: MSG = unsafe { std::mem::zeroed() };
         while unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
@@ -87,15 +87,16 @@ fn run(shared: &Shared) {
                 DispatchMessageW(&msg);
             }
         }
-        if hooked_at.elapsed() >= HOOK_INTERVAL {
-            hooked_at = Instant::now();
+        if hooked_at.is_none_or(|t| t.elapsed() >= HOOK_INTERVAL) {
+            hooked_at = Some(Instant::now());
             settings = config::load(&paths.config_file);
+            handled.forget_ended(shared);
             if settings.enabled {
                 hook_foreground_game(shared, &mut handled);
             }
         }
-        if drawn_at.elapsed() >= OVERLAY_INTERVAL && !overlay.is_null() {
-            drawn_at = Instant::now();
+        if drawn_at.is_none_or(|t| t.elapsed() >= OVERLAY_INTERVAL) && !overlay.is_null() {
+            drawn_at = Some(Instant::now());
             let mode = match settings.overlay {
                 Overlay::Off => 0,
                 Overlay::Compact => 1,
@@ -107,16 +108,46 @@ fn run(shared: &Shared) {
     }
 }
 
+/// Game processes already dealt with, by pid and start time: Windows reuses
+/// the pids of ended processes.
+#[derive(Default)]
+struct Handled {
+    processes: HashMap<u32, u64>,
+    /// The skipped game the notice is about.
+    noticed: Option<u32>,
+}
+
+impl Handled {
+    /// Returns true the first time it sees a process.
+    fn insert(&mut self, pid: u32) -> bool {
+        let Some(started) = inject::started(pid) else { return false };
+        self.processes.insert(pid, started) != Some(started)
+    }
+
+    /// Forgets processes that ended, and the notice about one.
+    fn forget_ended(&mut self, shared: &Shared) {
+        self.processes.retain(|pid, started| inject::started(*pid) == Some(*started));
+        if let Some(pid) = self.noticed
+            && !self.processes.contains_key(&pid)
+        {
+            self.noticed = None;
+            *shared.notice.lock().unwrap() = None;
+        }
+    }
+}
+
 /// Loads the hook into the game in front, once per game process.
-fn hook_foreground_game(shared: &Shared, handled: &mut HashSet<u32>) {
+fn hook_foreground_game(shared: &Shared, handled: &mut Handled) {
     match inject::foreground_game() {
         Some(inject::Found::Game { pid, name }) if handled.insert(pid) => {
+            handled.noticed = None;
             *shared.notice.lock().unwrap() = None;
             if let Err(e) = inject::inject(pid) {
                 *shared.error.lock().unwrap() = Some(format!("{name}: {e}"));
             }
         }
         Some(inject::Found::Skipped { pid, name, reason }) if handled.insert(pid) => {
+            handled.noticed = Some(pid);
             *shared.notice.lock().unwrap() = Some(format!("{name}: {reason}"));
         }
         _ => {}
@@ -189,17 +220,9 @@ unsafe fn update_overlay(hwnd: HWND, mode: u8, target_ms: Option<f64>) {
         unsafe { ShowWindow(hwnd, SW_HIDE) };
         return;
     };
-    let window = |ms: f64| {
-        let mut total = 0.0;
-        frames.iter().rev().take_while(|f| {
-            total += **f;
-            total <= ms
-        }).copied().collect::<Vec<f64>>()
-    };
-    let recent = window(AVERAGE_MS);
+    let recent = live::last_ms(&frames, AVERAGE_MS);
     let frame_ms = recent.iter().sum::<f64>() / recent.len().max(1) as f64;
-    let mut graph = window(GRAPH_MS);
-    graph.reverse();
+    let graph = live::last_ms(&frames, GRAPH_MS).to_vec();
     *READING.lock().unwrap() = Some(Reading { fps: 1000.0 / frame_ms, frame_ms, graph, target_ms });
     let (width, height) = if mode == 2 { (200, 74) } else { (160, 30) };
     unsafe {

@@ -7,6 +7,8 @@ use std::fs;
 use std::io;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LimitMethod {
@@ -164,19 +166,37 @@ pub fn render_control(s: &Settings) -> String {
 /// half a file. Skips unchanged files: every MangoHud config write makes
 /// MangoHud reload, which also ends a running measurement.
 fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
     if fs::read_to_string(path).is_ok_and(|old| old == text) {
         return Ok(());
     }
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
+    // A temp file of its own for every write, so two writers never share one.
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
+    tmp.push(format!(".{}-{}.tmp", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
     fs::write(&tmp, text)?;
-    fs::rename(&tmp, path)
+    // Windows refuses to replace a file another program (a virus scanner, a
+    // game reading it) holds open without delete sharing; that passes quickly.
+    let mut result = fs::rename(&tmp, path);
+    for _ in 0..10 {
+        if !cfg!(windows) || !matches!(&result, Err(e) if e.kind() == io::ErrorKind::PermissionDenied) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        result = fs::rename(&tmp, path);
+    }
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 pub fn save(s: &Settings, paths: &Paths) -> io::Result<()> {
+    // The window and the hotkey thread (Windows) both save.
+    static SAVING: Mutex<()> = Mutex::new(());
+    let _saving = SAVING.lock().unwrap_or_else(|e| e.into_inner());
     let control = render_control(s);
     write_atomic(&paths.control_file, &control)?;
     write_atomic(&paths.control_backup, &control)?;
@@ -250,6 +270,8 @@ pub fn load_games(path: &Path) -> BTreeMap<String, u32> {
 }
 
 pub fn save_games(games: &BTreeMap<String, u32>, path: &Path) -> io::Result<()> {
+    static SAVING: Mutex<()> = Mutex::new(());
+    let _saving = SAVING.lock().unwrap_or_else(|e| e.into_inner());
     let text: String = games.iter().map(|(game, fps)| format!("{game}={fps}\n")).collect();
     write_atomic(path, &text)
 }
