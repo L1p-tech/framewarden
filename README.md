@@ -27,7 +27,7 @@
 - **Less input lag in Proton games.** *Short render queue* stops DXVK and VKD3D-Proton from preparing frames ahead. Games with AMD Anti-Lag hand the limit to the driver, which waits right before input is read.
 - **Game list.** Change or remove the FPS remembered for each game in the settings.
 - **Hotkeys.** Toggle the limiter or change the FPS from inside the game.
-- **Windows: finds the game by itself.** No setup per game: Framewarden limits the Vulkan or Direct3D game in front and shows an FPS overlay over it. It stays out of games with anti-cheat.
+- **Windows: finds the game by itself.** No setup per game: Framewarden limits the Vulkan or Direct3D game in front and shows an FPS overlay over it. It skips launchers, browsers and chat apps, and stays out of games with anti-cheat.
 - **GPU readout.** Shows power draw and temperature (AMD).
 - **64- and 32-bit games.** Includes a layer for each (Linux).
 - **Optional overlay.** MangoHud on Linux, a built-in FPS overlay on Windows.
@@ -62,7 +62,7 @@ This installs the app and the layer system-wide. `lib32-framewarden-git` adds th
 
 Download `framewarden-<version>-windows-x64-setup.exe` from the [latest release](https://github.com/L1p-tech/framewarden/releases/latest) and run it. It installs for the current user only and needs no admin rights. By default Framewarden starts minimized when you sign in, so it is ready whenever a game starts. Remove it in *Settings → Apps*. Your settings are kept.
 
-If you prefer no installer, `framewarden-<version>-windows-x64.zip` holds the same files. Keep `framewarden_hook.dll` and `framewarden_layer.dll` next to `framewarden.exe`.
+If you prefer no installer, `framewarden-<version>-windows-x64.zip` holds the same files. Keep `framewarden_hook.dll` and `framewarden_layer.dll` next to `framewarden.exe`. Framewarden registers its Vulkan layer when it starts, so before deleting the folder, remove the value for `framewarden_layer.json` under `HKEY_CURRENT_USER\Software\Khronos\Vulkan\ImplicitLayers` in the Registry Editor.
 
 > Windows may warn about an unknown publisher, because the files are not code-signed. Choose *More info → Run anyway*.
 
@@ -82,7 +82,7 @@ The app shows the exact launch option to copy, including the MangoHud part if th
 ### Windows
 
 1. **Keep Framewarden running**, minimized is fine.
-2. **Start the game.** Vulkan games get the limit from Framewarden's Vulkan layer as soon as they draw frames. 64-bit Direct3D 10, 11 and 12 games get it about 10 seconds after their window comes to the front. Nothing needs to be set up per game.
+2. **Start the game.** Vulkan games get the limit from Framewarden's Vulkan layer as soon as they draw frames. 64-bit Direct3D 10, 11 and 12 games get it once their window is in front and they have been running for 10 seconds. Nothing needs to be set up per game.
 3. **Pick a limit** in the app or with the hotkeys. The FPS overlay shows over the game in borderless or windowed mode, not in exclusive fullscreen.
 
 The Vulkan layer is registered for every Vulkan program of your user, so it sees every game without a start option. It only limits while its own window is in front, and in a game where it finds anti-cheat (EAC, BattlEye, Vanguard and others) it switches itself off at startup. 32-bit games are not supported on Windows yet.
@@ -138,7 +138,7 @@ flowchart LR
 - **The layer only turns on** for games started with `FRAMEWARDEN=1`. Everything else runs untouched.
 - **Settings** are stored in `~/.config/framewarden`. MangoHud logs, if you use the overlay, go to `~/.local/share/framewarden/logs`.
 
-On Windows the same pacing code (`pacing/`) runs in two places. The app registers its Vulkan layer (`framewarden_layer.dll`) in `HKCU\Software\Khronos\Vulkan\ImplicitLayers`, so every Vulkan program loads it; it limits only while its own window is in front and not in games with anti-cheat. For Direct3D 10, 11 and 12 games the app waits until the game in front has settled for 10 seconds, then loads `framewarden_hook.dll` into it, which wraps the swap chain's `Present` and `Present1`. The control file and the frame logs live in `%TEMP%`, settings in `%APPDATA%\framewarden`. To keep Framewarden out of one Vulkan program, set `DISABLE_FRAMEWARDEN=1` for it.
+On Windows the same pacing code (`pacing/`) runs in two places. The app registers its Vulkan layer (`framewarden_layer.dll`) in `HKCU\Software\Khronos\Vulkan\ImplicitLayers`, so every Vulkan program loads it; it limits only while its own window is in front and not in games with anti-cheat. For Direct3D 10, 11 and 12 games the app waits until the game in front has been running for 10 seconds, then loads `framewarden_hook.dll` into it, which wraps the swap chain's `Present` and `Present1`. The control file and the frame logs live in `%TEMP%`, settings in `%APPDATA%\framewarden`. To keep Framewarden out of one Vulkan program, set `DISABLE_FRAMEWARDEN=1` for it.
 
 ## Build from source
 
