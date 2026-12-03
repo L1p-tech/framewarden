@@ -6,6 +6,9 @@
 //! driver instead, which then waits right before the game reads input. The
 //! own wait in vkQueuePresentKHR is skipped while that happens.
 //!
+//! On Linux it also logs when the frames really reached the screen, see
+//! timing.rs.
+//!
 //! On Windows the layer is registered for every Vulkan program of the user
 //! (see host.rs), so it only works while its own process is in front.
 
@@ -17,6 +20,7 @@ use std::sync::{LazyLock, Mutex, MutexGuard};
 
 #[cfg(windows)]
 mod host;
+mod timing;
 
 type Handle = *mut c_void;
 type VkResult = i32;
@@ -181,9 +185,23 @@ unsafe extern "system" fn create_device(physical: Handle, info: *const c_void, a
     let Some(next_create) = (unsafe { next_gipa(instance, c"vkCreateDevice".as_ptr()) }) else {
         return ERROR_INITIALIZATION_FAILED;
     };
-    let result = unsafe { transmute::<_, CreateDevice>(next_create)(physical, info, alloc, out) };
+    let next_create = unsafe { transmute::<_, CreateDevice>(next_create) };
+    let enumerate = unsafe { next_gipa(instance, c"vkEnumerateDeviceExtensionProperties".as_ptr()) }.map(|f| unsafe { transmute::<unsafe extern "system" fn(), timing::EnumerateDeviceExtensions>(f) });
+    let observe = unsafe { timing::game_times(info) };
+    let timing = if observe { None } else { unsafe { timing::patch_device(physical, info, enumerate) } };
+    let mut result = match &timing {
+        Some(t) => unsafe { next_create(physical, (&t.info as *const timing::DeviceCreateInfo).cast(), alloc, out) },
+        None => ERROR_INITIALIZATION_FAILED,
+    };
+    let timed = result == SUCCESS;
+    if !timed {
+        result = unsafe { next_create(physical, info, alloc, out) };
+    }
     if result == SUCCESS {
         let device = unsafe { *out };
+        if timed || observe {
+            unsafe { timing::device_created(dispatch_key(device), device, next_gdpa, observe) };
+        }
         let present = unsafe { next_gdpa(device, c"vkQueuePresentKHR".as_ptr()) }.map(|f| unsafe { transmute::<_, QueuePresent>(f) });
         let destroy = unsafe { next_gdpa(device, c"vkDestroyDevice".as_ptr()) }.map(|f| unsafe { transmute::<_, DestroyDevice>(f) });
         let anti_lag = unsafe { next_gdpa(device, c"vkAntiLagUpdateAMD".as_ptr()) }.map(|f| unsafe { transmute::<_, AntiLagUpdate>(f) });
@@ -197,6 +215,7 @@ unsafe extern "system" fn destroy_device(device: Handle, alloc: *const c_void) {
         return;
     }
     let data = lock(&DEVICES).remove(&unsafe { dispatch_key(device) });
+    timing::device_destroyed(unsafe { dispatch_key(device) });
     if let Some(destroy) = data.and_then(|d| d.destroy) {
         unsafe { destroy(device, alloc) };
     }
@@ -211,7 +230,7 @@ unsafe extern "system" fn queue_present(queue: Handle, info: *const c_void) -> V
         framewarden_pacing::pause();
         return unsafe { present(queue, info) };
     }
-    framewarden_pacing::present(|| unsafe { present(queue, info) })
+    framewarden_pacing::present(|| unsafe { timing::present(queue, info, present) })
 }
 
 unsafe extern "system" fn anti_lag_update(device: Handle, data: *const AntiLagData) {
@@ -286,7 +305,15 @@ unsafe extern "system" fn get_device_proc_addr(device: Handle, name: *const c_ch
     if name_bytes == b"vkQueuePresentKHR" {
         return if has_present { unsafe { intercept(name_bytes) } } else { None };
     }
+    if name_bytes == b"vkCreateSwapchainKHR" && timing::patches_swapchains(unsafe { dispatch_key(device) }) {
+        type CreateSwapchain = unsafe extern "system" fn(Handle, *const timing::SwapchainCreateInfo, *const c_void, *mut u64) -> VkResult;
+        return Some(unsafe { transmute::<CreateSwapchain, unsafe extern "system" fn()>(timing::create_swapchain) });
+    }
     let next = unsafe { next_gdpa(device, name) };
+    if name_bytes == b"vkGetPastPresentationTimingEXT" && next.is_some() && timing::observes(unsafe { dispatch_key(device) }) {
+        type PastTiming = unsafe extern "system" fn(Handle, *const timing::PastInfo, *mut timing::PastProperties) -> VkResult;
+        return Some(unsafe { transmute::<PastTiming, unsafe extern "system" fn()>(timing::past_timing) });
+    }
     if name_bytes == b"vkAntiLagUpdateAMD" && next.is_some() {
         return Some(unsafe { transmute::<AntiLagUpdate, unsafe extern "system" fn()>(anti_lag_update) });
     }
