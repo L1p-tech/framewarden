@@ -38,6 +38,10 @@ const LIVE_STATS_INTERVAL: Duration = Duration::from_millis(500);
 const MIN_SHOWN: usize = 60;
 /// Share of frames on the refresh grid from which Framewarden says VRR is off.
 const GRID_HINT_SHARE: f64 = 0.2;
+/// A game below this share of the limit while the GPU is less busy than
+/// SHORT_QUEUE_BUSY percent is held back, not limited by the GPU.
+const SHORT_QUEUE_SHORTFALL: f64 = 0.85;
+const SHORT_QUEUE_BUSY: f64 = 85.0;
 
 mod theme {
     use super::Color32;
@@ -125,6 +129,8 @@ struct App {
     notice: Option<String>,
     gpu: Option<gpu::Gpu>,
     gpu_reading: Option<gpu::Reading>,
+    /// GPU load in percent, averaged over the last scans.
+    gpu_busy: Option<f64>,
     /// Frame times from the Vulkan layer while a game runs, with their stats.
     live: Option<(Vec<f64>, session::Stats)>,
     /// Intervals between the frames on screen over the same time, with their
@@ -171,6 +177,7 @@ impl App {
             notice: None,
             gpu: gpu::Gpu::detect(),
             gpu_reading: None,
+            gpu_busy: None,
             live: None,
             shown: None,
             live_file: None,
@@ -195,6 +202,8 @@ impl App {
     fn scan(&mut self) {
         self.last_scan = Some(Instant::now());
         self.gpu_reading = self.gpu.as_ref().and_then(|g| g.read());
+        let busy = self.gpu_reading.as_ref().and_then(|r| r.busy);
+        self.gpu_busy = busy.map(|b| self.gpu_busy.map_or(b, |avg| avg * 0.7 + b * 0.3));
         self.live_file = live::find();
         self.adopt_external_change();
         let game = game::running();
@@ -409,6 +418,16 @@ impl App {
                  Adaptive Sync is not active for this game. {fix}"
             )).color(theme::CAUTION));
         }
+        if let (true, Some(_), Some((_, st)), Some(fps), Some(busy)) =
+            (LINUX && self.settings.short_queue, &self.game, &self.live, self.target(), self.gpu_busy)
+            && st.avg_fps < fps as f64 * SHORT_QUEUE_SHORTFALL
+            && busy < SHORT_QUEUE_BUSY
+        {
+            ui.label(RichText::new(format!(
+                "The game stays below the limit while the graphics card is only {busy:.0} % busy. \
+                 Short render queue can keep AMD cards at a low clock: turn it off in the settings under Mode and update the launch option."
+            )).color(theme::CAUTION));
+        }
         if let Some(n) = &self.notice {
             ui.label(RichText::new(n).color(theme::CAUTION));
         }
@@ -528,8 +547,9 @@ impl App {
             if LINUX {
                 ui.checkbox(&mut s.short_queue, "Short render queue")
                     .on_hover_text("For Proton games (DXVK, VKD3D-Proton): the game may prepare only one frame ahead, \
-                                    so the limit also holds back input. Cuts lag by up to a few frames; can cost FPS when \
-                                    the GPU is fully loaded. Changes the launch option below.");
+                                    so the limit also holds back input. Cuts lag by up to a few frames. On AMD cards it can \
+                                    keep the GPU at a low clock, so a game stays well below the limit: turn it off then. \
+                                    Changes the launch option below.");
                 ui.label(RichText::new(
                     "Games with AMD Anti-Lag hand the limit to the driver, which waits right before input is read.",
                 ).size(11.0).color(theme::DIM));

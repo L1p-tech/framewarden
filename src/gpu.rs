@@ -4,12 +4,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub struct Gpu {
+    device: PathBuf,
     hwmon: PathBuf,
 }
 
 pub struct Reading {
     pub watts: f64,
     pub celsius: f64,
+    /// How busy the card was in percent, when the driver reports it.
+    pub busy: Option<f64>,
 }
 
 impl Gpu {
@@ -26,10 +29,10 @@ impl Gpu {
                     .flatten()
                     .map(|h| h.path())
                     .find(|h| fs::read_to_string(h.join("name")).is_ok_and(|n| n.trim() == "amdgpu"))?;
-                Some((vram, hwmon))
+                Some((vram, dev, hwmon))
             })
-            .max_by_key(|(vram, _)| *vram)
-            .map(|(_, hwmon)| Gpu { hwmon })
+            .max_by_key(|(vram, _, _)| *vram)
+            .map(|(_, device, hwmon)| Gpu { device, hwmon })
     }
 
     /// Board power (microwatts) and edge temperature (millidegrees).
@@ -39,6 +42,7 @@ impl Gpu {
         Some(Reading {
             watts: micro_watts as f64 / 1e6,
             celsius: milli_celsius as f64 / 1000.0,
+            busy: read_num(&self.device.join("gpu_busy_percent")).map(|b| b as f64),
         })
     }
 }
