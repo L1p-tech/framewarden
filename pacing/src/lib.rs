@@ -12,11 +12,14 @@
 //!                   early: wait before present, most even frame times)
 //!
 //! Frame log framewarden-<pid> next to the control file, little endian:
-//!   0..4   magic "FWL2"
+//!   0..4   magic "FWL3"
 //!   4..8   u32 number of ring slots
 //!   8..16  u64 frames written so far
 //!   16..24 u64 time of the last frame, milliseconds since the Unix epoch
-//!   24..   ring of u32 frame intervals in nanoseconds, slot = frame % slots
+//!   24..32 u64 frames on screen written so far
+//!   32..   ring of u32 present intervals in nanoseconds, slot = frame % slots,
+//!          then a ring of the same size of u32 intervals between frames on
+//!          screen, as far as the driver reports them (Linux Vulkan layer)
 
 use std::fs::{self, File};
 use std::path::PathBuf;
@@ -37,9 +40,9 @@ const FRESH_MS: u64 = 1500;
 /// called it this recently.
 const DRIVER_HOLD: Duration = Duration::from_secs(1);
 
-pub const MAGIC: &[u8; 4] = b"FWL2";
+pub const MAGIC: &[u8; 4] = b"FWL3";
 pub const SLOTS: u32 = 2048;
-pub const HEADER_LEN: u64 = 24;
+pub const HEADER_LEN: u64 = 32;
 
 static PAUSED: AtomicBool = AtomicBool::new(false);
 static LIMITER: Mutex<Limiter> = Mutex::new(Limiter::new());
@@ -90,6 +93,7 @@ struct Recorder {
     file: File,
     last: Option<Instant>,
     frames: u64,
+    shown: u64,
 }
 
 impl Recorder {
@@ -100,12 +104,19 @@ impl Recorder {
         #[cfg(windows)]
         std::os::windows::fs::OpenOptionsExt::attributes(&mut options, 0x100 /* FILE_ATTRIBUTE_TEMPORARY */);
         let file = options.open(log_path()).ok()?;
-        file.set_len(HEADER_LEN + SLOTS as u64 * 4).ok()?;
+        file.set_len(HEADER_LEN + SLOTS as u64 * 8).ok()?;
         let mut header = [0u8; 8];
         header[..4].copy_from_slice(MAGIC);
         header[4..8].copy_from_slice(&SLOTS.to_le_bytes());
         write_at(&file, &header, 0);
-        Some(Recorder { file, last: None, frames: 0 })
+        Some(Recorder { file, last: None, frames: 0, shown: 0 })
+    }
+
+    fn shown(&mut self, nanos: u32) {
+        let slot = self.shown % SLOTS as u64;
+        write_at(&self.file, &nanos.to_le_bytes(), HEADER_LEN + (SLOTS as u64 + slot) * 4);
+        self.shown += 1;
+        write_at(&self.file, &self.shown.to_le_bytes(), 24);
     }
 
     fn frame(&mut self) {
@@ -219,6 +230,14 @@ pub fn present<R>(present: impl FnOnce() -> R) -> R {
         wait_until(deadline);
     }
     result
+}
+
+/// Logs the interval between two consecutive frames on screen, as reported
+/// by the driver some frames after their present.
+pub fn shown(interval_ns: u32) {
+    if let Some(recorder) = lock(&RECORDER).as_mut() {
+        recorder.shown(interval_ns);
+    }
 }
 
 /// Called for presents that are let through without limiting (Windows: while
