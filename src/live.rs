@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const PREFIX: &str = "framewarden-";
+/// Format of the logs: FWL2 has present intervals only, FWL3 also frames on screen.
 const HEADER_LEN: usize = 24;
+const HEADER_LEN_3: usize = 32;
 /// A game that presented within this time counts as running.
 const FRESH: Duration = Duration::from_millis(1500);
 /// Files of games that stopped this long ago are removed.
@@ -24,7 +26,7 @@ pub fn dir() -> PathBuf {
 pub fn last_frame(path: &Path) -> Option<SystemTime> {
     let mut header = [0u8; HEADER_LEN];
     let read = fs::File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut header));
-    if read.is_ok() && &header[..4] == b"FWL2" {
+    if read.is_ok() && matches!(&header[..4], b"FWL2" | b"FWL3") {
         let millis = u64::from_le_bytes(header[16..24].try_into().ok()?);
         return Some(UNIX_EPOCH + Duration::from_millis(millis));
     }
@@ -66,14 +68,22 @@ pub fn find() -> Option<PathBuf> {
 
 /// Frame times in ms covering the last few seconds, oldest first, while the
 /// game still presents. Cheap enough to call on every repaint.
+#[cfg(windows)]
 pub fn read(path: &Path) -> Option<Vec<f64>> {
+    read_with_shown(path).map(|(frames, _)| frames)
+}
+
+/// Like `read`, plus the intervals between frames on screen over the same
+/// time, as far as the driver reports them (empty otherwise).
+pub fn read_with_shown(path: &Path) -> Option<(Vec<f64>, Vec<f64>)> {
     let data = fs::read(path).ok()?;
-    let (last, frames) = parse(&data)?;
+    let (last, frames, shown) = parse(&data)?;
     if age(last) > FRESH {
         return None;
     }
     let frames = last_ms(&frames, WINDOW_MS).to_vec();
-    (!frames.is_empty()).then_some(frames)
+    let shown = last_ms(&shown, WINDOW_MS).to_vec();
+    (!frames.is_empty()).then_some((frames, shown))
 }
 
 /// The newest frames that cover `ms`, oldest first. Includes the frame that
@@ -89,23 +99,37 @@ pub fn last_ms(frames: &[f64], ms: f64) -> &[f64] {
     &frames[start..]
 }
 
-/// Time of the last frame and the logged frame times in ms, oldest first.
-fn parse(data: &[u8]) -> Option<(SystemTime, Vec<f64>)> {
-    if data.get(..4)? != b"FWL2" {
-        return None;
-    }
+/// Time of the last frame, the logged present intervals and the intervals
+/// between frames on screen, in ms, oldest first.
+fn parse(data: &[u8]) -> Option<(SystemTime, Vec<f64>, Vec<f64>)> {
+    let header_len = match data.get(..4)? {
+        b"FWL2" => HEADER_LEN,
+        b"FWL3" => HEADER_LEN_3,
+        _ => return None,
+    };
     let slots = u32::from_le_bytes(data.get(4..8)?.try_into().ok()?) as u64;
     let count = u64::from_le_bytes(data.get(8..16)?.try_into().ok()?);
     let last = UNIX_EPOCH + Duration::from_millis(u64::from_le_bytes(data.get(16..24)?.try_into().ok()?));
-    let ring = data.get(HEADER_LEN..HEADER_LEN + slots as usize * 4)?;
+    let ring_len = slots as usize * 4;
+    let frames = ring(data.get(header_len..header_len + ring_len)?, slots, count)?;
+    let shown = if header_len == HEADER_LEN_3 {
+        let shown_count = u64::from_le_bytes(data.get(24..32)?.try_into().ok()?);
+        ring(data.get(header_len + ring_len..header_len + 2 * ring_len)?, slots, shown_count)?
+    } else {
+        Vec::new()
+    };
+    Some((last, frames, shown))
+}
+
+/// The newest `count.min(slots)` intervals of a ring in ms, oldest first.
+fn ring(ring: &[u8], slots: u64, count: u64) -> Option<Vec<f64>> {
     let n = count.min(slots);
-    let frames = (count - n..count)
+    (count - n..count)
         .map(|i| {
             let at = (i % slots) as usize * 4;
             Some(u32::from_le_bytes(ring.get(at..at + 4)?.try_into().ok()?) as f64 / 1e6)
         })
-        .collect::<Option<Vec<f64>>>()?;
-    Some((last, frames))
+        .collect()
 }
 
 #[cfg(test)]
@@ -129,7 +153,21 @@ mod tests {
     fn parses_in_order_after_wraparound() {
         let data = file(4, &[1_000_000, 2_000_000, 3_000_000, 4_000_000, 5_000_000, 6_000_000]);
         let at = UNIX_EPOCH + Duration::from_millis(1_700_000_000_000);
-        assert_eq!(parse(&data), Some((at, vec![3.0, 4.0, 5.0, 6.0])));
+        assert_eq!(parse(&data), Some((at, vec![3.0, 4.0, 5.0, 6.0], vec![])));
+    }
+
+    #[test]
+    fn parses_frames_on_screen() {
+        let mut data = b"FWL3".to_vec();
+        data.extend(2u32.to_le_bytes());
+        data.extend(3u64.to_le_bytes());
+        data.extend(1_700_000_000_000u64.to_le_bytes());
+        data.extend(1u64.to_le_bytes());
+        for ns in [3_000_000u32, 2_000_000, 5_555_000, 0] {
+            data.extend(ns.to_le_bytes());
+        }
+        let at = UNIX_EPOCH + Duration::from_millis(1_700_000_000_000);
+        assert_eq!(parse(&data), Some((at, vec![2.0, 3.0], vec![5.555])));
     }
 
     #[test]

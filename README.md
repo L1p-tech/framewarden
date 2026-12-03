@@ -21,6 +21,7 @@
 
 - **Even frame times.** Its own Vulkan layer (Linux) or Direct3D hook (Windows) paces every frame, accurate to the microsecond.
 - **Live graph.** Shows frame times while you play, with average, 1% low, jitter and a verdict: *Smooth*, *Minor stutters* or *Stutters*.
+- **What reaches the screen (Linux).** A second line shows when frames were really shown, as the driver reports it. The verdict follows that line, and Framewarden tells you when frames snap to the refresh rate because Adaptive Sync is not active.
 - **Per-game limits.** Remembers the FPS for each game and switches automatically.
 - **Changes apply live.** Raise or lower the limit while the game runs, no restart needed.
 - **Two pacing modes.** *Late* gives the lowest latency, *early* gives the evenest frame times.
@@ -136,6 +137,7 @@ flowchart LR
 - **The layer** (`layer/`, `VK_LAYER_FRAMEWARDEN_timing`) waits in `vkQueuePresentKHR`. In *late* mode it waits after the present, for the lowest latency. In *early* mode it waits before the present, for the evenest frame times. It sleeps until shortly before the deadline and spins for the rest, which keeps it precise.
 - **The app** writes the target to `/dev/shm/framewarden.control`. The layer re-reads it four times per second, so changes apply live. The app reads the frame intervals back from a shared ring buffer and draws the graph.
 - **The layer only turns on** for games started with `FRAMEWARDEN=1`. Everything else runs untouched.
+- **Frames on screen** come from `VK_EXT_present_timing` (Mesa 26.1 or newer). DXVK and VKD3D-Proton use it themselves, so the layer only reads along; for other games it turns it on. Under Xwayland the driver reports when the compositor took the frame, natively under Wayland when its first pixel went out. `FRAMEWARDEN_PRESENT_TIMING=0` turns it off.
 - **Settings** are stored in `~/.config/framewarden`. MangoHud logs, if you use the overlay, go to `~/.local/share/framewarden/logs`.
 
 On Windows the same pacing code (`pacing/`) runs in two places. The app registers its Vulkan layer (`framewarden_layer.dll`) in `HKCU\Software\Khronos\Vulkan\ImplicitLayers`, so every Vulkan program loads it; it limits only while its own window is in front and not in games with anti-cheat. For Direct3D 10, 11 and 12 games the app waits until the game in front has been running for 10 seconds, then loads `framewarden_hook.dll` into it, which wraps the swap chain's `Present` and `Present1`. The control file and the frame logs live in `%TEMP%`, settings in `%APPDATA%\framewarden`. To keep Framewarden out of one Vulkan program, set `DISABLE_FRAMEWARDEN=1` for it.

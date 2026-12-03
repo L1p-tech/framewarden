@@ -33,6 +33,11 @@ const ROW_HEIGHT: f32 = 28.0;
 /// Repaint interval while live data comes in (about 60 FPS for a smoothly scrolling graph).
 const LIVE_REPAINT: Duration = Duration::from_millis(16);
 const LIVE_STATS_INTERVAL: Duration = Duration::from_millis(500);
+/// Frames on screen needed in the live window before they count; fewer
+/// means the driver does not report them.
+const MIN_SHOWN: usize = 60;
+/// Share of frames on the refresh grid from which Framewarden says VRR is off.
+const GRID_HINT_SHARE: f64 = 0.2;
 /// A game below this share of the limit while the GPU is less busy than
 /// SHORT_QUEUE_BUSY percent is held back, not limited by the GPU.
 const SHORT_QUEUE_SHORTFALL: f64 = 0.85;
@@ -128,6 +133,9 @@ struct App {
     gpu_busy: Option<f64>,
     /// Frame times from the Vulkan layer while a game runs, with their stats.
     live: Option<(Vec<f64>, session::Stats)>,
+    /// Intervals between the frames on screen over the same time, with their
+    /// stats, when the driver reports them.
+    shown: Option<(Vec<f64>, session::Stats)>,
     live_file: Option<PathBuf>,
     /// The last seconds of the most recent game, shown after it closed.
     last_live: Option<(Vec<f64>, session::Stats)>,
@@ -171,6 +179,7 @@ impl App {
             gpu_reading: None,
             gpu_busy: None,
             live: None,
+            shown: None,
             live_file: None,
             last_live: None,
             mangohud_installed: config::mangohud_installed(),
@@ -371,9 +380,11 @@ impl App {
                 (game.to_owned(), &sess.stats, ago)
             })
         };
+        let on_screen = self.shown.as_ref().filter(|_| self.live.is_some());
         if let Some((source, st, ago)) = measurement {
-            let (verdict, color) = smoothness(st.jitter_ms);
-            ui.horizontal(|ui| {
+            let on_screen_stats = on_screen.map(|(_, s)| s);
+            let (verdict, color) = smoothness(on_screen_stats.unwrap_or(st).jitter_ms);
+            ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 ui.label(RichText::new(format!("{source}  ·")).color(theme::DIM));
                 let r = ui.label(RichText::new(verdict).color(color));
@@ -384,7 +395,28 @@ impl App {
                     "·  avg {:.0}  ·  1% low {:.0}  ·  jitter {:.2} ms{ago}",
                     st.avg_fps, st.low1_fps, st.jitter_ms
                 )).color(theme::DIM));
+                if let Some(s) = on_screen_stats {
+                    ui.label(RichText::new("·").color(theme::DIM));
+                    ui.label(RichText::new(format!("on screen {:.2} ms", s.jitter_ms)).color(theme::TEXT)).on_hover_text(
+                        "Jitter of the frames as the display got them, reported by the driver. \
+                         The verdict follows this line, because it is what you see.",
+                    );
+                }
             });
+        }
+        if let (Some((shown, _)), Some(d), Some(fps)) = (on_screen, &self.display, self.target())
+            && session::on_refresh_grid(shown, d.refresh, fps) >= GRID_HINT_SHARE
+        {
+            let hz = d.hz();
+            let fix = if LINUX { "Set Adaptive Sync to Always in System Settings → Display" } else { "Turn on Adaptive Sync for this game" };
+            let fix = match (1..=8).filter(|k| hz % k == 0).map(|k| hz / k).find(|&f| f <= fps) {
+                Some(even) => format!("{fix}, or limit to {even} FPS."),
+                None => format!("{fix}."),
+            };
+            ui.label(RichText::new(format!(
+                "Frames reach the screen in steps of the {hz} Hz refresh, so they look uneven although the game sends them evenly. \
+                 Adaptive Sync is not active for this game. {fix}"
+            )).color(theme::CAUTION));
         }
         if let (true, Some(_), Some((_, st)), Some(fps), Some(busy)) =
             (LINUX && self.settings.short_queue, &self.game, &self.live, self.target(), self.gpu_busy)
@@ -422,21 +454,26 @@ impl App {
                 return;
             };
             let target_ms = self.target().map(|t| 1000.0 / t as f64);
-            let max = frametimes.iter().cloned().fold(0.0, f64::max);
             let is_live = from_layer.is_some();
-            let points: PlotPoints = if is_live {
-                // Time axis ending now, so the graph scrolls evenly whatever the frame rate.
+            let shown = self.shown.as_ref().filter(|_| self.live.is_some()).map(|(s, _)| s);
+            let max = frametimes.iter().chain(shown.into_iter().flatten()).cloned().fold(0.0, f64::max);
+            // Time axis ending now, so the graph scrolls evenly whatever the frame rate.
+            let timeline = |intervals: &[f64]| -> PlotPoints {
                 let mut t = 0.0;
-                let mut pts: Vec<[f64; 2]> = frametimes.iter().rev().map(|ft| {
+                let mut pts: Vec<[f64; 2]> = intervals.iter().rev().map(|ft| {
                     let p = [-t, *ft];
                     t += ft / 1000.0;
                     p
                 }).collect();
                 pts.reverse();
                 pts.into()
+            };
+            let points: PlotPoints = if is_live {
+                timeline(frametimes)
             } else {
                 frametimes.iter().enumerate().map(|(i, ft)| [i as f64, *ft]).collect()
             };
+            let shown_points = shown.map(|s| timeline(s));
             let mut plot = Plot::new("frametimes");
             if is_live {
                 plot = plot.include_x(-live::WINDOW_MS / 1000.0).include_x(0.0);
@@ -457,6 +494,9 @@ impl App {
                 .include_y((max * 1.15).max(target_ms.unwrap_or(0.0) * 2.0))
                 .show(ui, |p| {
                     p.line(Line::new("frame time", points).color(smoothness(stats.jitter_ms).1).width(1.5).fill(0.0).fill_alpha(0.3));
+                    if let Some(points) = shown_points {
+                        p.line(Line::new("on screen", points).color(theme::TEXT).width(1.0));
+                    }
                     if let Some(t) = target_ms {
                         p.hline(HLine::new("target", t).color(theme::GUIDE).width(1.0));
                     }
@@ -707,19 +747,28 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let frames = self.live_file.as_deref().and_then(live::read);
+        let read = self.live_file.as_deref().and_then(live::read_with_shown);
         let previous = self.live.take();
-        match (frames, previous) {
-            (Some(frames), previous) => {
+        let previous_shown = self.shown.take();
+        match (read, previous) {
+            (Some((frames, shown)), previous) => {
                 // The graph follows every repaint; the numbers only twice a second so they stay readable.
+                let due = previous.is_none() || self.live_stats_at.elapsed() >= LIVE_STATS_INTERVAL;
+                if due {
+                    self.live_stats_at = Instant::now();
+                }
                 let stats = match previous {
-                    Some((_, stats)) if self.live_stats_at.elapsed() < LIVE_STATS_INTERVAL => stats,
-                    _ => {
-                        self.live_stats_at = Instant::now();
-                        session::compute(&frames, self.target())
-                    }
+                    Some((_, stats)) if !due => stats,
+                    _ => session::compute(&frames, self.target()),
                 };
                 self.live = Some((frames, stats));
+                if shown.len() >= MIN_SHOWN {
+                    let stats = match previous_shown {
+                        Some((_, stats)) if !due => stats,
+                        _ => session::compute(&shown, self.target()),
+                    };
+                    self.shown = Some((shown, stats));
+                }
             }
             (None, Some(previous)) => self.last_live = Some(previous),
             (None, None) => {}

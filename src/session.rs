@@ -80,6 +80,26 @@ pub fn compute(frametimes: &[f64], target_fps: Option<u32>) -> Stats {
     }
 }
 
+/// Share of the frames on screen that came a whole number of refreshes apart
+/// although the limit asks for a frame time in between: the compositor then
+/// shows each frame on the next refresh, so VRR is not active. Zero when the
+/// limit itself is a whole number of refreshes.
+pub fn on_refresh_grid(shown: &[f64], refresh_hz: f64, target_fps: u32) -> f64 {
+    if shown.is_empty() || refresh_hz <= 0.0 || target_fps == 0 {
+        return 0.0;
+    }
+    let refresh = 1000.0 / refresh_hz;
+    let target = 1000.0 / target_fps as f64;
+    if (target - (target / refresh).round() * refresh).abs() < 1.0 {
+        return 0.0;
+    }
+    let snapped = shown.iter().filter(|&&ms| {
+        let refreshes = (ms / refresh).round();
+        refreshes >= 1.0 && (ms - refreshes * refresh).abs() < 0.35 && (ms - target).abs() > 1.0
+    });
+    snapped.count() as f64 / shown.len() as f64
+}
+
 /// Newest frame log in `dir` (summary files are skipped).
 pub fn newest_log(dir: &Path) -> Option<(PathBuf, SystemTime)> {
     fs::read_dir(dir)
@@ -141,6 +161,16 @@ fps,frametime,cpu_load,gpu_load,elapsed\n\
         assert!((s.low1_fps - 1000.0 / 33.3).abs() < 1e-9);
         assert!((s.on_target.unwrap() - 0.75).abs() < 1e-9);
         assert!(s.jitter_ms > 7.0);
+    }
+
+    #[test]
+    fn frames_on_the_refresh_grid() {
+        let without_vrr = [5.556, 11.111, 5.556, 11.111];
+        let with_vrr = [8.33, 8.34, 8.32, 8.33];
+        assert_eq!(on_refresh_grid(&without_vrr, 180.0, 120), 1.0);
+        assert_eq!(on_refresh_grid(&with_vrr, 180.0, 120), 0.0);
+        assert_eq!(on_refresh_grid(&[11.111, 11.111], 180.0, 90), 0.0);
+        assert_eq!(on_refresh_grid(&[], 180.0, 120), 0.0);
     }
 
     #[test]
