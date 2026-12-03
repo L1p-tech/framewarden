@@ -24,7 +24,7 @@
 - **Per-game limits.** Remembers the FPS for each game and switches automatically.
 - **Changes apply live.** Raise or lower the limit while the game runs, no restart needed.
 - **Two pacing modes.** *Late* gives the lowest latency, *early* gives the evenest frame times.
-- **Less input lag in Proton games.** *Short render queue* stops DXVK and VKD3D-Proton from preparing frames ahead. Games with AMD Anti-Lag hand the limit to the driver, which waits right before input is read.
+- **Less input lag in Proton games.** *Short render queue* stops DXVK and VKD3D-Proton from preparing frames ahead. On AMD cards this can keep the GPU at a low clock, so Framewarden tells you when a game stays well below the limit because of it. Games with AMD Anti-Lag hand the limit to the driver, which waits right before input is read.
 - **Game list.** Change or remove the FPS remembered for each game in the settings.
 - **Hotkeys.** Toggle the limiter or change the FPS from inside the game.
 - **Windows: finds the game by itself.** No setup per game: Framewarden limits the Vulkan or Direct3D game in front and shows an FPS overlay over it. It skips launchers, browsers and chat apps, and stays out of games with anti-cheat.
