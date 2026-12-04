@@ -41,6 +41,17 @@ const GRID_HINT_SHARE: f64 = 0.2;
 /// SHORT_QUEUE_BUSY percent is held back, not limited by the GPU.
 const SHORT_QUEUE_SHORTFALL: f64 = 0.85;
 const SHORT_QUEUE_BUSY: f64 = 85.0;
+/// The limit search lets the game run free for a second, then samples this
+/// many windows of the live graph, one after the other.
+const SUGGEST_WARMUP: Duration = Duration::from_secs(1);
+const SUGGEST_WINDOW: Duration = Duration::from_millis(live::WINDOW_MS as u64);
+const SUGGEST_WINDOWS: u32 = 4;
+
+enum Suggest {
+    Measuring { started: Instant, was_enabled: bool, windows: u32, frames: Vec<f64> },
+    Done(session::Suggestion),
+    Failed(&'static str),
+}
 
 mod theme {
     use super::Color32;
@@ -136,6 +147,8 @@ struct App {
     /// stats, when the driver reports them.
     shown: Option<(Vec<f64>, session::Stats)>,
     live_file: Option<PathBuf>,
+    /// The search for the best limit of the running game.
+    suggest: Option<Suggest>,
     /// The last seconds of the most recent game, shown after it closed.
     last_live: Option<(Vec<f64>, session::Stats)>,
     mangohud_installed: bool,
@@ -178,6 +191,7 @@ impl App {
             gpu_reading: None,
             gpu_busy: None,
             live: None,
+            suggest: None,
             shown: None,
             live_file: None,
             last_live: None,
@@ -192,6 +206,98 @@ impl App {
         };
         app.scan();
         app
+    }
+
+    /// Takes the next window of the live graph while the limit search runs, and
+    /// ends it with the result, or without one when the game closes.
+    fn advance_suggestion(&mut self) {
+        let Some(Suggest::Measuring { started, was_enabled, windows, frames }) = &mut self.suggest else { return };
+        let was_enabled = *was_enabled;
+        let Some((live, _)) = &self.live else {
+            self.settings.enabled = was_enabled;
+            self.suggest = Some(Suggest::Failed("The game closed before the measurement was done."));
+            return;
+        };
+        if started.elapsed() >= SUGGEST_WARMUP + SUGGEST_WINDOW * (*windows + 1) {
+            frames.extend_from_slice(live);
+            *windows += 1;
+        }
+        if *windows < SUGGEST_WINDOWS {
+            return;
+        }
+        self.settings.enabled = was_enabled;
+        self.suggest = Some(match session::suggest_limit(frames, self.display.as_ref()) {
+            Some(s) => Suggest::Done(s),
+            None => Suggest::Failed("The measurement did not give a usable limit. Try again while the game is busy."),
+        });
+    }
+
+    fn cancel_suggestion(&mut self) {
+        if let Some(Suggest::Measuring { was_enabled, .. }) = &self.suggest {
+            self.settings.enabled = *was_enabled;
+        }
+        self.suggest = None;
+    }
+
+    fn suggest_ui(&mut self, ui: &mut egui::Ui) {
+        enum Action {
+            Start,
+            Cancel,
+            Apply(u32),
+        }
+        let mut action = None;
+        ui.horizontal_wrapped(|ui| match &self.suggest {
+            None if self.live.is_some() => {
+                if ui.small_button("Find best limit").on_hover_text(
+                    "Lets the game run without a limit for about 20 seconds, then suggests the highest limit it holds. \
+                     Your limit comes back afterwards. Play a busy scene meanwhile.",
+                ).clicked() {
+                    action = Some(Action::Start);
+                }
+            }
+            None => {}
+            Some(Suggest::Measuring { started, .. }) => {
+                let total = (SUGGEST_WARMUP + SUGGEST_WINDOW * SUGGEST_WINDOWS).as_secs();
+                let left = total.saturating_sub(started.elapsed().as_secs());
+                ui.label(RichText::new(format!("Measuring without a limit … {left} s. Play a busy scene.")).color(theme::CAUTION));
+                if ui.small_button("Cancel").clicked() {
+                    action = Some(Action::Cancel);
+                }
+            }
+            Some(Suggest::Done(s)) => {
+                let why = if s.divisor {
+                    format!("a divisor of your refresh rate, because Adaptive Sync is off; the game holds {:.0} FPS in 99 % of the frames", s.holds)
+                } else {
+                    format!("the game holds {:.0} FPS in 99 % of the frames", s.holds)
+                };
+                ui.label(RichText::new(format!("Suggested limit: {} FPS, {why}.", s.fps)).color(theme::ACCENT));
+                if ui.small_button("Apply").clicked() {
+                    action = Some(Action::Apply(s.fps));
+                }
+                if ui.small_button("Dismiss").clicked() {
+                    action = Some(Action::Cancel);
+                }
+            }
+            Some(Suggest::Failed(why)) => {
+                ui.label(RichText::new(*why).color(theme::CAUTION));
+                if ui.small_button("Dismiss").clicked() {
+                    action = Some(Action::Cancel);
+                }
+            }
+        });
+        match action {
+            Some(Action::Start) => {
+                self.suggest = Some(Suggest::Measuring { started: Instant::now(), was_enabled: self.settings.enabled, windows: 0, frames: Vec::new() });
+                self.settings.enabled = false;
+            }
+            Some(Action::Cancel) => self.cancel_suggestion(),
+            Some(Action::Apply(fps)) => {
+                self.settings.fps = config::clamp_fps(fps);
+                self.settings.enabled = true;
+                self.suggest = None;
+            }
+            None => {}
+        }
     }
 
     fn target(&self) -> Option<u32> {
@@ -781,6 +887,7 @@ impl eframe::App for App {
             (None, Some(previous)) => self.last_live = Some(previous),
             (None, None) => {}
         }
+        self.advance_suggestion();
         let ctx = ui.ctx().clone();
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::BG).inner_margin(Margin::same(12)))
@@ -788,6 +895,9 @@ impl eframe::App for App {
                 self.toolbar_ui(ui);
                 ui.add_space(2.0);
                 self.info_ui(ui);
+                if !self.show_settings {
+                    self.suggest_ui(ui);
+                }
                 if self.show_settings {
                     self.settings_ui(ui);
                 } else {
@@ -801,6 +911,7 @@ impl eframe::App for App {
 
     /// A change made just before closing is saved too.
     fn on_exit(&mut self) {
+        self.cancel_suggestion();
         self.save_if_due(true);
     }
 }
