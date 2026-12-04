@@ -22,6 +22,7 @@
 - **Even frame times.** Its own Vulkan layer (Linux) or Direct3D hook (Windows) paces every frame, accurate to the microsecond.
 - **Live graph.** Shows frame times while you play, with average, 1% low, jitter and a verdict: *Smooth*, *Minor stutters* or *Stutters*.
 - **What reaches the screen (Linux).** A second line shows when frames were really shown, as the driver reports it. The verdict follows that line, and Framewarden tells you when frames snap to the refresh rate because Adaptive Sync is not active.
+- **Find the best limit.** One click lets the running game go without a limit for about 20 seconds, then suggests the highest limit it holds in 99 % of the frames: below what the display can show, and a divisor of the refresh rate when Adaptive Sync is off. Your limit comes back, and you decide whether to apply the suggestion.
 - **Per-game limits.** Remembers the FPS for each game and switches automatically. On Linux every Steam game is limited without a launch option.
 - **Changes apply live.** Raise or lower the limit while the game runs, no restart needed.
 - **Two pacing modes.** *Late* gives the lowest latency, *early* gives the evenest frame times.

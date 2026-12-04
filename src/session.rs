@@ -80,6 +80,39 @@ pub fn compute(frametimes: &[f64], target_fps: Option<u32>) -> Stats {
     }
 }
 
+/// A limit worth trying, from frame times measured without a limit.
+pub struct Suggestion {
+    pub fps: u32,
+    /// FPS the game holds in 99 % of the frames.
+    pub holds: f64,
+    /// The limit is a divisor of the refresh rate, because Adaptive Sync is off.
+    pub divisor: bool,
+}
+
+/// Frames needed before a measurement says anything.
+const MIN_SUGGEST_FRAMES: usize = 300;
+
+/// The highest limit the game holds in 99 % of the frames, kept below what the
+/// display can show: with Adaptive Sync a bit under the refresh rate, without
+/// it a divisor of the refresh rate so every frame stays on screen equally long.
+pub fn suggest_limit(frametimes: &[f64], display: Option<&crate::display::Display>) -> Option<Suggestion> {
+    if frametimes.len() < MIN_SUGGEST_FRAMES {
+        return None;
+    }
+    let mut sorted = frametimes.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let holds = fps(sorted[sorted.len() * 99 / 100]);
+    let fixed_refresh = display.filter(|d| d.vrr == Some(false));
+    if let Some(d) = fixed_refresh {
+        let hz = d.hz();
+        let fps = (1..=8).map(|k| hz / k).find(|&f| f as f64 <= holds && f >= 20)?;
+        return Some(Suggestion { fps, holds, divisor: true });
+    }
+    let cap = display.map_or(u32::MAX, |d| d.vrr_cap());
+    let fps = (holds.floor() as u32).min(cap) / 5 * 5;
+    (fps >= 20).then_some(Suggestion { fps, holds, divisor: false })
+}
+
 /// Share of the frames on screen that came a whole number of refreshes apart
 /// although the limit asks for a frame time in between: the compositor then
 /// shows each frame on the next refresh, so VRR is not active. Zero when the
@@ -171,6 +204,25 @@ fps,frametime,cpu_load,gpu_load,elapsed\n\
         assert_eq!(on_refresh_grid(&with_vrr, 180.0, 120), 0.0);
         assert_eq!(on_refresh_grid(&[11.111, 11.111], 180.0, 90), 0.0);
         assert_eq!(on_refresh_grid(&[], 180.0, 120), 0.0);
+    }
+
+    #[test]
+    fn suggests_what_the_game_holds() {
+        use crate::display::Display;
+        let display = |vrr| Display { name: "DP-2".to_owned(), refresh: 180.0, vrr };
+        let steady = vec![6.0; 600];
+        let vrr = suggest_limit(&steady, Some(&display(Some(true)))).unwrap();
+        assert_eq!((vrr.fps, vrr.divisor), (165, false));
+        let fixed = suggest_limit(&steady, Some(&display(Some(false)))).unwrap();
+        assert_eq!((fixed.fps, fixed.divisor), (90, true));
+        let fast = vec![2.0; 600];
+        assert_eq!(suggest_limit(&fast, Some(&display(Some(true)))).unwrap().fps, 170);
+        assert_eq!(suggest_limit(&fast, None).unwrap().fps, 500);
+        let mut hitches = vec![8.0; 600];
+        hitches.extend([40.0; 4]);
+        assert_eq!(suggest_limit(&hitches, Some(&display(None))).unwrap().fps, 125);
+        assert!(suggest_limit(&steady[..100], None).is_none());
+        assert!(suggest_limit(&vec![100.0; 600], None).is_none());
     }
 
     #[test]
