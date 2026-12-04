@@ -23,7 +23,7 @@
 - **Live graph.** Shows frame times while you play, with average, 1% low, jitter and a verdict: *Smooth*, *Minor stutters* or *Stutters*.
 - **What reaches the screen (Linux).** A second line shows when frames were really shown, as the driver reports it. The verdict follows that line, and Framewarden tells you when frames snap to the refresh rate because Adaptive Sync is not active.
 - **Find the best limit.** One click lets the running game go without a limit for about 20 seconds, then suggests the highest limit it holds in 99 % of the frames: below what the display can show, and a divisor of the refresh rate when Adaptive Sync is off. Your limit comes back, and you decide whether to apply the suggestion.
-- **Per-game limits.** Remembers the FPS for each game and switches automatically. On Linux every Steam game is limited without a launch option.
+- **Per-game limits.** Remembers the FPS for each game and switches automatically. On Linux, *Limit every Steam game* in the settings limits Steam games without a launch option.
 - **Changes apply live.** Raise or lower the limit while the game runs, no restart needed.
 - **Two pacing modes.** *Late* gives the lowest latency, *early* gives the evenest frame times.
 - **Less input lag in Proton games.** *Short render queue* stops DXVK and VKD3D-Proton from preparing frames ahead. On AMD cards this can keep the GPU at a low clock, so Framewarden tells you when a game stays well below the limit because of it. Games with AMD Anti-Lag hand the limit to the driver, which waits right before input is read.
@@ -73,13 +73,15 @@ If you prefer no installer, `framewarden-<version>-windows-x64.zip` holds the sa
 ### Linux
 
 1. **Start Framewarden once** from the app menu. This also sets up the Vulkan layer and, on KDE Plasma, the hotkeys.
-2. **Pick a limit** in the app and start a Steam game. Framewarden limits every Steam game by itself and remembers the limit per game. The graph fills in as soon as the game draws frames.
+2. **Add the launch option** in the game's *Properties → Launch Options* in Steam. The app shows the exact line to copy, which also covers the short render queue and the MangoHud overlay:
 
-Games with anti-cheat in their folder are left alone, and *Limit every Steam game* in the settings turns the automatic part off. Games outside Steam, the short render queue and the MangoHud overlay need a launch option. Add it in the game's *Properties → Launch Options* in Steam; the app shows the exact line to copy:
+   ```
+   FRAMEWARDEN=1 %command%
+   ```
 
-```
-FRAMEWARDEN=1 %command%
-```
+3. **Pick a limit** in the app and start the game. Framewarden remembers the limit per game. The graph fills in as soon as the game draws frames.
+
+To limit every Steam game without a launch option, turn on *Limit every Steam game* in the settings. Games with anti-cheat in their folder are left alone then.
 
 ### Windows
 
