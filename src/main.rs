@@ -657,8 +657,8 @@ impl App {
                                     Changes the launch option below.");
                 ui.checkbox(&mut s.auto_steam, "Limit every Steam game")
                     .on_hover_text("Framewarden's layer takes part in every Steam game by itself, without a launch option. \
-                                    Games with anti-cheat in their folder are left alone. Turn it off to limit only games \
-                                    started with the launch option below.");
+                                    Games with anti-cheat in their folder are left alone. When it is off, only games \
+                                    started with the launch option below are limited.");
                 ui.label(RichText::new(
                     "Games with AMD Anti-Lag hand the limit to the driver, which waits right before input is read.",
                 ).size(11.0).color(theme::DIM));
@@ -667,7 +667,7 @@ impl App {
             section(ui, "Games");
             if self.games.is_empty() {
                 let hint = if LINUX {
-                    "Steam games you play show up here with their FPS."
+                    "Games you play with Framewarden show up here with their FPS."
                 } else {
                     "Games you play show up here with their FPS. Supports Vulkan and 64-bit Direct3D 10, 11 and 12 games."
                 };
@@ -734,10 +734,12 @@ impl App {
 
             if LINUX {
                 section(ui, "Steam launch option");
-                ui.label(RichText::new(
+                ui.label(RichText::new(if s.auto_steam {
                     "Only needed for the short render queue, the MangoHud overlay and games outside Steam, \
-                     or to limit a game with anti-cheat on purpose.",
-                ).size(11.0).color(theme::DIM));
+                     or to limit a game with anti-cheat on purpose."
+                } else {
+                    "Put this into a game's Properties → Launch Options in Steam to limit it."
+                }).size(11.0).color(theme::DIM));
                 let opt = self.paths.launch_option(s);
                 ui.horizontal(|ui| {
                     let copied = self.copied_at.is_some_and(|t| t.elapsed() < Duration::from_millis(1500));

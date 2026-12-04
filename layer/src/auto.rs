@@ -1,8 +1,7 @@
 //! Linux: the layer is registered for every Vulkan program of the user, so it
 //! decides at startup whether to take part in this process. It does in games
-//! started with FRAMEWARDEN=1, and in every Steam game (Steam sets
-//! SteamGameId) unless the app turned that off or the game's folder holds
-//! anti-cheat. Everything else gets the plain driver.
+//! started with FRAMEWARDEN=1, and, when the app turned that on, in every
+//! Steam game (Steam sets SteamGameId) whose folder holds no anti-cheat. Everything else gets the plain driver.
 
 use std::path::PathBuf;
 
