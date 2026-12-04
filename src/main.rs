@@ -1014,8 +1014,8 @@ fn main() -> eframe::Result {
             .with_title("Framewarden")
             .with_app_id("framewarden")
             .with_icon(icon)
-            .with_inner_size([440.0, 320.0])
-            .with_min_inner_size([380.0, 260.0]),
+            .with_inner_size([560.0, 440.0])
+            .with_min_inner_size([420.0, 300.0]),
         ..Default::default()
     };
     eframe::run_native("Framewarden", options, Box::new(move |cc| {
