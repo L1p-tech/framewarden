@@ -12,6 +12,11 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: target-portable
+          key: portable-${{ hashFiles('Cargo.lock', 'packaging/portable/Dockerfile') }}
+          restore-keys: portable-
       - name: Build the portable archive in the Steam Runtime SDK
         run: sh packaging/portable/build.sh
       - name: Test
@@ -37,11 +42,13 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Build
+      - name: Install Rust
         run: |
           rustup update stable --no-self-update
           rustup default stable
-          cargo build --locked --release --workspace
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --locked --release --workspace
       - name: Test
         run: cargo test --locked --release --workspace
       - name: Build the installer and the zip
