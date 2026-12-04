@@ -10,6 +10,8 @@
 //!   fps=90
 //!   method=late    (late: wait after present, lowest latency;
 //!                   early: wait before present, most even frame times)
+//!   auto=1         (Linux: limit every Steam game, not only those started
+//!                   with FRAMEWARDEN=1)
 //!
 //! Frame log framewarden-<pid> next to the control file, little endian:
 //!   0..4   magic "FWL3"
@@ -246,6 +248,15 @@ pub fn shown(interval_ns: u32) {
 pub fn pause() {
     // Only a flag: the log itself is not created for programs that never get limited.
     PAUSED.store(true, Ordering::Relaxed);
+}
+
+/// Whether the control file lets the layer take part in every Steam game, not
+/// only in games started with FRAMEWARDEN=1. On unless it says `auto=0`.
+pub fn automatic() -> bool {
+    let control = fs::read_to_string(shared_dir().join("framewarden.control"))
+        .or_else(|e| control_backup().map_or(Err(e), fs::read_to_string))
+        .unwrap_or_default();
+    !control.lines().any(|l| l.split_once('=').is_some_and(|(k, v)| k.trim() == "auto" && v.trim() == "0"))
 }
 
 /// Whether another copy of this crate in the same process, the Vulkan layer,

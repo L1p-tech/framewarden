@@ -37,8 +37,8 @@ fn manifest(lib: &Path, name_suffix: &str) -> String {
 
 /// Implicit layer manifests pointing at the libraries next to this executable,
 /// for builds run from the source tree or an unpacked archive. A system-wide
-/// installation brings its own manifests. The layer only activates in games
-/// started with FRAMEWARDEN=1.
+/// installation brings its own manifests. The layer decides itself whether to
+/// take part in a program, see layer/src/auto.rs.
 #[cfg(unix)]
 pub fn layer() -> Result<(), String> {
     let exe = exe()?;

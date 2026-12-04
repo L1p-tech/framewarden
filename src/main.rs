@@ -26,8 +26,7 @@ use egui_plot::{HLine, Line, Plot, PlotPoints};
 /// value does not make MangoHud reload on every step.
 const SAVE_DELAY: Duration = Duration::from_millis(400);
 const KEEP_LOGS: usize = 20;
-/// Linux uses the Vulkan layer with a Steam launch option, MangoHud and KDE
-/// hotkeys; on Windows the app loads its hook into the game in front.
+/// Linux uses the Vulkan layer in Steam games, MangoHud and KDE hotkeys; on Windows the app loads its hook into the game in front.
 const LINUX: bool = cfg!(unix);
 const ROW_HEIGHT: f32 = 28.0;
 /// Repaint interval while live data comes in (about 60 FPS for a smoothly scrolling graph).
@@ -347,7 +346,7 @@ impl App {
                 (None, _) => {
                     ui.label(RichText::new("No game running").color(theme::DIM))
                         .on_hover_text(if LINUX {
-                            "Start a game with the Steam launch option from the settings."
+                            "Start a Steam game; Framewarden limits it by itself. Games outside Steam need the launch option from the settings."
                         } else {
                             "Start a Vulkan or a 64-bit Direct3D 10, 11 or 12 game; Framewarden finds it when its window is in front."
                         });
@@ -448,7 +447,7 @@ impl App {
             };
             let Some((frametimes, stats)) = data else {
                 ui.centered_and_justified(|ui| {
-                    let hint = if LINUX { "Start a game with the launch option from the settings." } else { "Start a game. Framewarden finds it when its window is in front." };
+                    let hint = if LINUX { "Start a Steam game. Games outside Steam need the launch option from the settings." } else { "Start a game. Framewarden finds it when its window is in front." };
                     ui.label(RichText::new(hint).color(theme::DIM));
                 });
                 return;
@@ -550,6 +549,10 @@ impl App {
                                     so the limit also holds back input. Cuts lag by up to a few frames. On AMD cards it can \
                                     keep the GPU at a low clock, so a game stays well below the limit: turn it off then. \
                                     Changes the launch option below.");
+                ui.checkbox(&mut s.auto_steam, "Limit every Steam game")
+                    .on_hover_text("Framewarden's layer takes part in every Steam game by itself, without a launch option. \
+                                    Games with anti-cheat in their folder are left alone. Turn it off to limit only games \
+                                    started with the launch option below.");
                 ui.label(RichText::new(
                     "Games with AMD Anti-Lag hand the limit to the driver, which waits right before input is read.",
                 ).size(11.0).color(theme::DIM));
@@ -558,7 +561,7 @@ impl App {
             section(ui, "Games");
             if self.games.is_empty() {
                 let hint = if LINUX {
-                    "Games you start with the launch option show up here with their FPS."
+                    "Steam games you play show up here with their FPS."
                 } else {
                     "Games you play show up here with their FPS. Supports Vulkan and 64-bit Direct3D 10, 11 and 12 games."
                 };
@@ -625,6 +628,10 @@ impl App {
 
             if LINUX {
                 section(ui, "Steam launch option");
+                ui.label(RichText::new(
+                    "Only needed for the short render queue, the MangoHud overlay and games outside Steam, \
+                     or to limit a game with anti-cheat on purpose.",
+                ).size(11.0).color(theme::DIM));
                 let opt = self.paths.launch_option(s);
                 ui.horizontal(|ui| {
                     let copied = self.copied_at.is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
@@ -717,8 +724,9 @@ impl App {
 
             section(ui, "Anti-cheat");
             ui.label(RichText::new(if LINUX {
-                "The launch option loads Framewarden's Vulkan layer into the game. Online games with anti-cheat (EAC, BattlEye) \
-                 may not allow that. Check the game's rules first; use at your own risk."
+                "Framewarden's Vulkan layer is loaded into Steam games and into games started with the launch option. \
+                 It stays out of Steam games with anti-cheat (EAC, BattlEye and others) in their folder, but cannot spot every kind. \
+                 Online games may not allow a limiter. Use it for single-player games, at your own risk."
             } else {
                 "Framewarden loads its DLL into the Direct3D game in front, and its Vulkan layer into every Vulkan \
                  program. Both stay out of games where they find anti-cheat (EAC, BattlEye, Vanguard and others), \

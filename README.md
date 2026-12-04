@@ -22,7 +22,7 @@
 - **Even frame times.** Its own Vulkan layer (Linux) or Direct3D hook (Windows) paces every frame, accurate to the microsecond.
 - **Live graph.** Shows frame times while you play, with average, 1% low, jitter and a verdict: *Smooth*, *Minor stutters* or *Stutters*.
 - **What reaches the screen (Linux).** A second line shows when frames were really shown, as the driver reports it. The verdict follows that line, and Framewarden tells you when frames snap to the refresh rate because Adaptive Sync is not active.
-- **Per-game limits.** Remembers the FPS for each game and switches automatically.
+- **Per-game limits.** Remembers the FPS for each game and switches automatically. On Linux every Steam game is limited without a launch option.
 - **Changes apply live.** Raise or lower the limit while the game runs, no restart needed.
 - **Two pacing modes.** *Late* gives the lowest latency, *early* gives the evenest frame times.
 - **Less input lag in Proton games.** *Short render queue* stops DXVK and VKD3D-Proton from preparing frames ahead. On AMD cards this can keep the GPU at a low clock, so Framewarden tells you when a game stays well below the limit because of it. Games with AMD Anti-Lag hand the limit to the driver, which waits right before input is read.
@@ -72,13 +72,13 @@ If you prefer no installer, `framewarden-<version>-windows-x64.zip` holds the sa
 ### Linux
 
 1. **Start Framewarden once** from the app menu. This also sets up the Vulkan layer and, on KDE Plasma, the hotkeys.
-2. **Add the launch option in Steam.** Go to the game's *Properties → Launch Options* and enter:
-   ```
-   FRAMEWARDEN=1 %command%
-   ```
-3. **Pick a limit** in the app and start the game. The graph fills in as soon as the game draws frames.
+2. **Pick a limit** in the app and start a Steam game. Framewarden limits every Steam game by itself and remembers the limit per game. The graph fills in as soon as the game draws frames.
 
-The app shows the exact launch option to copy, including the MangoHud part if the overlay is on.
+Games with anti-cheat in their folder are left alone, and *Limit every Steam game* in the settings turns the automatic part off. Games outside Steam, the short render queue and the MangoHud overlay need a launch option. Add it in the game's *Properties → Launch Options* in Steam; the app shows the exact line to copy:
+
+```
+FRAMEWARDEN=1 %command%
+```
 
 ### Windows
 
@@ -107,7 +107,7 @@ framewarden --fps-down
 ### Tips
 
 - **Frame generation:** the limit counts generated frames too. With Lossless Scaling (LSFG), set the limit to 50–60 FPS, because LSFG multiplies it afterwards.
-- **Anti-cheat:** Framewarden loads code into the game on both systems. On Windows the Vulkan layer is registered for every Vulkan program, though it switches itself off in games where it finds EAC, BattlEye, Vanguard and others. Online games may not allow any of this and may ban you. It is meant for single-player games. Check the game's rules first; use at your own risk.
+- **Anti-cheat:** Framewarden loads code into the game on both systems. The Vulkan layer is registered for every Vulkan program, though it switches itself off in games where it finds EAC, BattlEye, Vanguard and others (on Linux: anti-cheat in the folder of a Steam game; `FRAMEWARDEN=1` overrides that). Online games may not allow any of this and may ban you. It is meant for single-player games. Check the game's rules first; use at your own risk.
 
 ## Compatibility
 
@@ -136,7 +136,7 @@ flowchart LR
 
 - **The layer** (`layer/`, `VK_LAYER_FRAMEWARDEN_timing`) waits in `vkQueuePresentKHR`. In *late* mode it waits after the present, for the lowest latency. In *early* mode it waits before the present, for the evenest frame times. It sleeps until shortly before the deadline and spins for the rest, which keeps it precise.
 - **The app** writes the target to `/dev/shm/framewarden.control`. The layer re-reads it four times per second, so changes apply live. The app reads the frame intervals back from a shared ring buffer and draws the graph.
-- **The layer only turns on** for games started with `FRAMEWARDEN=1`. Everything else runs untouched.
+- **The layer only turns on** in Steam games (Steam sets `SteamGameId`) and in games started with `FRAMEWARDEN=1`; the loader skips it everywhere else. In Steam games it stays out when the app turned that off or when the game's folder holds anti-cheat. `FRAMEWARDEN=1` overrides both, `DISABLE_FRAMEWARDEN=1` keeps it out of one program.
 - **Frames on screen** come from `VK_EXT_present_timing` (Mesa 26.1 or newer). DXVK and VKD3D-Proton use it themselves, so the layer only reads along; for other games it turns it on. Under Xwayland the driver reports when the compositor took the frame, natively under Wayland when its first pixel went out. `FRAMEWARDEN_PRESENT_TIMING=0` turns it off.
 - **Settings** are stored in `~/.config/framewarden`. MangoHud logs, if you use the overlay, go to `~/.local/share/framewarden/logs`.
 
