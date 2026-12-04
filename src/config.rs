@@ -53,6 +53,8 @@ pub struct Settings {
     /// Let DXVK and VKD3D-Proton queue only one frame, so the limiter holds
     /// back the game itself instead of only the presentation.
     pub short_queue: bool,
+    /// Linux: limit every Steam game, not only games started with FRAMEWARDEN=1.
+    pub auto_steam: bool,
     /// Seconds after game start until a measurement starts (0 = only by hotkey).
     pub autostart_secs: u32,
     /// Length of one measurement in seconds.
@@ -67,6 +69,7 @@ impl Default for Settings {
             method: LimitMethod::Late,
             overlay: Overlay::Off,
             short_queue: false,
+            auto_steam: true,
             autostart_secs: 10,
             measure_secs: 30,
         }
@@ -133,6 +136,7 @@ pub fn render(s: &Settings, log_dir: &Path) -> String {
     out += &format!("# framewarden_fps={}\n", s.fps);
     out += &format!("# framewarden_overlay={}\n", s.overlay.as_str());
     out += &format!("# framewarden_short_queue={}\n", s.short_queue as u8);
+    out += &format!("# framewarden_auto={}\n", s.auto_steam as u8);
 
     // Framewarden's Vulkan layer limits; a second limiter in MangoHud would fight it.
     // The method is kept here only so load() can read it back.
@@ -159,7 +163,7 @@ pub fn render(s: &Settings, log_dir: &Path) -> String {
 
 /// What the Vulkan layer limits to.
 pub fn render_control(s: &Settings) -> String {
-    format!("enabled={}\nfps={}\nmethod={}\n", s.enabled as u8, s.fps, s.method.as_str())
+    format!("enabled={}\nfps={}\nmethod={}\nauto={}\n", s.enabled as u8, s.fps, s.method.as_str(), s.auto_steam as u8)
 }
 
 /// Writes via temp file + rename, so neither MangoHud nor the layer ever reads
@@ -224,6 +228,7 @@ pub fn load(path: &Path) -> Settings {
                 }
             }
             "framewarden_short_queue" => s.short_queue = val.trim() == "1",
+            "framewarden_auto" => s.auto_steam = val.trim() != "0",
             "fps_limit_method" => {
                 s.method = if val.trim() == "early" { LimitMethod::Early } else { LimitMethod::Late }
             }
@@ -296,6 +301,7 @@ mod tests {
             method: LimitMethod::Late,
             overlay: Overlay::Graph,
             short_queue: true,
+            auto_steam: false,
             autostart_secs: 0,
             measure_secs: 45,
         };
@@ -309,8 +315,8 @@ mod tests {
         let text = fs::read_to_string(&paths.config_file).unwrap();
         assert!(text.contains("fps_limit=0\n"));
         assert_eq!(load(&paths.config_file), enabled);
-        assert_eq!(fs::read_to_string(&paths.control_file).unwrap(), "enabled=1\nfps=141\nmethod=late\n");
-        assert_eq!(fs::read_to_string(&paths.control_backup).unwrap(), "enabled=1\nfps=141\nmethod=late\n");
+        assert_eq!(fs::read_to_string(&paths.control_file).unwrap(), "enabled=1\nfps=141\nmethod=late\nauto=0\n");
+        assert_eq!(fs::read_to_string(&paths.control_backup).unwrap(), "enabled=1\nfps=141\nmethod=late\nauto=0\n");
 
         let games = BTreeMap::from([("witcher3.exe".to_owned(), 90), ("Cyberpunk2077.exe".to_owned(), 60)]);
         save_games(&games, &paths.games_file).unwrap();

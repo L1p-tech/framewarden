@@ -9,6 +9,9 @@
 //! On Linux it also logs when the frames really reached the screen, see
 //! timing.rs.
 //!
+//! On Linux it is registered for every Vulkan program too, but only takes part
+//! in Steam games and games started with FRAMEWARDEN=1, see auto.rs.
+//!
 //! On Windows the layer is registered for every Vulkan program of the user
 //! (see host.rs), so it only works while its own process is in front.
 
@@ -18,6 +21,8 @@ use std::mem::transmute;
 use std::ptr::{null, null_mut};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
+#[cfg(unix)]
+mod auto;
 #[cfg(windows)]
 mod host;
 mod timing;
@@ -335,6 +340,10 @@ pub unsafe extern "system" fn vkNegotiateLoaderLayerInterfaceVersion(v: *mut Neg
     // gets the plain driver instead.
     #[cfg(windows)]
     if host::anti_cheat().is_some() {
+        return ERROR_INITIALIZATION_FAILED;
+    }
+    #[cfg(unix)]
+    if !auto::wanted() {
         return ERROR_INITIALIZATION_FAILED;
     }
     v.loader_layer_interface_version = v.loader_layer_interface_version.min(2);

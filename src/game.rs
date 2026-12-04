@@ -21,8 +21,11 @@ pub fn is_helper(name: &str) -> bool {
 pub fn running() -> Option<String> {
     use std::fs;
     use std::path::Path;
-    /// Only processes that set this get the layer (see the layer manifest).
-    const ENABLE_ENV: &[u8] = b"FRAMEWARDEN=1";
+    // Processes that set FRAMEWARDEN=1, or that run as a Steam game (SteamGameId),
+    // get the layer (see layer/src/auto.rs).
+    let wants_layer = |v: &[u8]| {
+        v == b"FRAMEWARDEN=1" || v.strip_prefix(b"SteamGameId=").is_some_and(|id| !id.is_empty() && id != b"0")
+    };
     /// The layer is loaded only into processes that use Vulkan, which skips
     /// the launcher shells, Proton and wine helpers that inherit the variable.
     const LAYER_LIB: &str = "libframewarden_layer.so";
@@ -39,7 +42,7 @@ pub fn running() -> Option<String> {
         .filter_map(|pid| {
             let dir = Path::new("/proc").join(pid.to_string());
             let env = fs::read(dir.join("environ")).ok()?;
-            if !env.split(|b| *b == 0).any(|v| v == ENABLE_ENV) {
+            if !env.split(|b| *b == 0).any(wants_layer) {
                 return None;
             }
             let maps = fs::read_to_string(dir.join("maps")).ok()?;
