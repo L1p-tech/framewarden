@@ -11,7 +11,7 @@ const HEADER_LEN: usize = 24;
 const HEADER_LEN_3: usize = 32;
 /// A game that presented within this time counts as running.
 const FRESH: Duration = Duration::from_millis(1500);
-/// Files of games that stopped this long ago are removed.
+/// Files of games that stopped this long ago and have exited are removed.
 const STALE: Duration = Duration::from_secs(600);
 /// Length of the live graph.
 pub const WINDOW_MS: f64 = 5000.0;
@@ -42,8 +42,31 @@ pub fn pid(path: &Path) -> Option<u32> {
     path.file_name()?.to_str()?.strip_prefix(PREFIX)?.parse().ok()
 }
 
+/// Whether a process still runs. A game that is minimized or hidden may not
+/// present for a long time, and its layer keeps writing to the same file.
+#[cfg(not(windows))]
+fn alive(pid: u32) -> bool {
+    Path::new("/proc").join(pid.to_string()).exists()
+}
+
+#[cfg(windows)]
+fn alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return GetLastError() != ERROR_INVALID_PARAMETER;
+        }
+        let mut code = 0;
+        let ok = GetExitCodeProcess(process, &mut code);
+        CloseHandle(process);
+        ok == 0 || code == STILL_ACTIVE as u32
+    }
+}
+
 /// Logs of processes presenting right now, with the time of their last frame.
-/// Also removes logs of games that stopped long ago.
+/// Also removes logs of games that stopped long ago and have exited.
 pub fn presenting() -> Vec<(SystemTime, PathBuf)> {
     let Ok(entries) = fs::read_dir(dir()) else { return Vec::new() };
     let mut logs = Vec::new();
@@ -52,7 +75,7 @@ pub fn presenting() -> Vec<(SystemTime, PathBuf)> {
             continue;
         }
         let Some(last) = last_frame(&path) else { continue };
-        if age(last) > STALE {
+        if age(last) > STALE && !pid(&path).is_some_and(alive) {
             let _ = fs::remove_file(&path);
         } else if age(last) <= FRESH {
             logs.push((last, path));
@@ -147,6 +170,12 @@ mod tests {
         }
         data.extend(ring.iter().flat_map(|ns| ns.to_le_bytes()));
         data
+    }
+
+    #[test]
+    fn knows_running_processes() {
+        assert!(alive(std::process::id()));
+        assert!(!alive(u32::MAX - 1));
     }
 
     #[test]
