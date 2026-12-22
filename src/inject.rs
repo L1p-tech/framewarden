@@ -105,7 +105,7 @@ fn uptime(pid: u32) -> Option<std::time::Duration> {
     let created = started(pid)?;
     let mut now = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
     unsafe { GetSystemTimeAsFileTime(&mut now) };
-    Some(std::time::Duration::from_nanos(ticks(now).saturating_sub(created) * 100))
+    Some(std::time::Duration::from_nanos(ticks(now).saturating_sub(created).saturating_mul(100)))
 }
 
 fn is_32bit(pid: u32) -> bool {

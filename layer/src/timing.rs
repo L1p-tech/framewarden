@@ -19,6 +19,7 @@ use crate::{ERROR_INITIALIZATION_FAILED, GetDeviceProcAddr, Handle, QueuePresent
 
 pub type EnumerateDeviceExtensions = unsafe extern "system" fn(Handle, *const c_char, *mut u32, *mut ExtensionProperties) -> VkResult;
 type CreateSwapchain = unsafe extern "system" fn(Handle, *const SwapchainCreateInfo, *const c_void, *mut u64) -> VkResult;
+type DestroySwapchain = unsafe extern "system" fn(Handle, u64, *const c_void);
 type SetQueueSize = unsafe extern "system" fn(Handle, u64, u32) -> VkResult;
 type GetTimeDomains = unsafe extern "system" fn(Handle, u64, *mut TimeDomainProperties, *mut u64) -> VkResult;
 type GetPastTiming = unsafe extern "system" fn(Handle, *const PastInfo, *mut PastProperties) -> VkResult;
@@ -95,7 +96,21 @@ pub struct SwapchainCreateInfo {
     s_type: i32,
     p_next: *const c_void,
     flags: u32,
-    rest: [u64; 10],
+    surface: u64,
+    min_image_count: u32,
+    image_format: i32,
+    image_color_space: i32,
+    image_extent: [u32; 2],
+    image_array_layers: u32,
+    image_usage: u32,
+    image_sharing_mode: i32,
+    queue_family_index_count: u32,
+    queue_family_indices: *const u32,
+    pre_transform: i32,
+    composite_alpha: i32,
+    present_mode: i32,
+    clipped: u32,
+    old_swapchain: u64,
 }
 
 #[repr(C)]
@@ -191,6 +206,7 @@ struct Device {
     /// The game uses present timing itself and the layer only reads along.
     observed: bool,
     create_swapchain: Option<CreateSwapchain>,
+    destroy_swapchain: Option<DestroySwapchain>,
     set_queue_size: Option<SetQueueSize>,
     time_domains: Option<GetTimeDomains>,
     past_timing: Option<GetPastTiming>,
@@ -198,6 +214,7 @@ struct Device {
 
 #[derive(Default)]
 struct Swapchain {
+    device_key: usize,
     /// Set for swapchains the layer created with present timing.
     time_domain_id: Option<u64>,
     next_id: u64,
@@ -289,15 +306,17 @@ pub unsafe fn patch_device(physical: Handle, info: *const c_void, enumerate: Opt
 }
 
 pub unsafe fn device_created(key: usize, device: Handle, gdpa: GetDeviceProcAddr, observed: bool) {
+    type RawFn = unsafe extern "system" fn();
     let get = |name: &CStr| unsafe { gdpa(device, name.as_ptr()) };
     let data = unsafe {
         Device {
             handle: device as usize,
             observed,
-            create_swapchain: get(c"vkCreateSwapchainKHR").map(|f| std::mem::transmute::<_, CreateSwapchain>(f)),
-            set_queue_size: get(c"vkSetSwapchainPresentTimingQueueSizeEXT").map(|f| std::mem::transmute::<_, SetQueueSize>(f)),
-            time_domains: get(c"vkGetSwapchainTimeDomainPropertiesEXT").map(|f| std::mem::transmute::<_, GetTimeDomains>(f)),
-            past_timing: get(c"vkGetPastPresentationTimingEXT").map(|f| std::mem::transmute::<_, GetPastTiming>(f)),
+            create_swapchain: get(c"vkCreateSwapchainKHR").map(|f| std::mem::transmute::<RawFn, CreateSwapchain>(f)),
+            destroy_swapchain: get(c"vkDestroySwapchainKHR").map(|f| std::mem::transmute::<RawFn, DestroySwapchain>(f)),
+            set_queue_size: get(c"vkSetSwapchainPresentTimingQueueSizeEXT").map(|f| std::mem::transmute::<RawFn, SetQueueSize>(f)),
+            time_domains: get(c"vkGetSwapchainTimeDomainPropertiesEXT").map(|f| std::mem::transmute::<RawFn, GetTimeDomains>(f)),
+            past_timing: get(c"vkGetPastPresentationTimingEXT").map(|f| std::mem::transmute::<RawFn, GetPastTiming>(f)),
         }
     };
     lock(&DEVICES).insert(key, data);
@@ -306,7 +325,13 @@ pub unsafe fn device_created(key: usize, device: Handle, gdpa: GetDeviceProcAddr
 pub fn device_destroyed(key: usize) {
     if *ENABLED {
         lock(&DEVICES).remove(&key);
+        lock(&SWAPCHAINS).retain(|_, s| s.device_key != key);
     }
+}
+
+/// Whether the layer tracks timing state for this device's swapchains.
+pub fn tracks(key: usize) -> bool {
+    *ENABLED && lock(&DEVICES).contains_key(&key)
 }
 
 /// Whether the layer creates this device's swapchains with present timing.
@@ -338,21 +363,34 @@ unsafe fn time_domain(device: Handle, swapchain: u64, f: GetTimeDomains) -> u64 
 }
 
 pub unsafe extern "system" fn create_swapchain(device: Handle, info: *const SwapchainCreateInfo, alloc: *const c_void, out: *mut u64) -> VkResult {
-    let (create, set_queue_size, time_domains) = match lock(&DEVICES).get(&unsafe { dispatch_key(device) }) {
+    if device.is_null() || info.is_null() || out.is_null() {
+        return ERROR_INITIALIZATION_FAILED;
+    }
+    let key = unsafe { dispatch_key(device) };
+    let (create, set_queue_size, time_domains) = match lock(&DEVICES).get(&key) {
         Some(d) => (d.create_swapchain, d.set_queue_size, d.time_domains),
         None => return ERROR_INITIALIZATION_FAILED,
     };
     let Some(create) = create else { return ERROR_INITIALIZATION_FAILED };
     let (Some(set_queue_size), Some(time_domains)) = (set_queue_size, time_domains) else {
-        return unsafe { create(device, info, alloc, out) };
+        let result = unsafe { create(device, info, alloc, out) };
+        if result == SUCCESS {
+            lock(&SWAPCHAINS).remove(&unsafe { *out });
+        }
+        return result;
     };
     let mut patched = unsafe { *info };
     patched.flags |= SWAPCHAIN_PRESENT_ID_2 | SWAPCHAIN_PRESENT_TIMING;
     if unsafe { create(device, &patched, alloc, out) } != SUCCESS {
-        return unsafe { create(device, info, alloc, out) };
+        let result = unsafe { create(device, info, alloc, out) };
+        if result == SUCCESS {
+            // Clear any stale entry if the driver reused a previously destroyed handle.
+            lock(&SWAPCHAINS).remove(&unsafe { *out });
+        }
+        return result;
     }
     let swapchain = unsafe { *out };
-    let mut state = Swapchain { next_id: 1, ..Default::default() };
+    let mut state = Swapchain { device_key: key, next_id: 1, ..Default::default() };
     if unsafe { set_queue_size(device, swapchain, QUEUE_SIZE) } == SUCCESS {
         state.time_domain_id = Some(unsafe { time_domain(device, swapchain, time_domains) });
     }
@@ -360,13 +398,25 @@ pub unsafe extern "system" fn create_swapchain(device: Handle, info: *const Swap
     SUCCESS
 }
 
+pub unsafe extern "system" fn destroy_swapchain(device: Handle, swapchain: u64, alloc: *const c_void) {
+    if device.is_null() {
+        return;
+    }
+    lock(&SWAPCHAINS).remove(&swapchain);
+    let destroy = lock(&DEVICES).get(&unsafe { dispatch_key(device) }).and_then(|d| d.destroy_swapchain);
+    if let Some(destroy) = destroy {
+        unsafe { destroy(device, swapchain, alloc) };
+    }
+}
+
 /// Presents with timing requests added for swapchains the layer created, then
 /// collects the reports that came back.
 pub unsafe fn present(queue: Handle, info: *const c_void, next: QueuePresent) -> VkResult {
-    if !*ENABLED || info.is_null() {
+    if !*ENABLED || queue.is_null() || info.is_null() {
         return unsafe { next(queue, info) };
     }
-    let (device, past_timing, observed) = match lock(&DEVICES).get(&unsafe { dispatch_key(queue) }) {
+    let key = unsafe { dispatch_key(queue) };
+    let (device, past_timing, observed) = match lock(&DEVICES).get(&key) {
         Some(d) => (d.handle as Handle, d.past_timing, d.observed),
         None => return unsafe { next(queue, info) },
     };
@@ -383,7 +433,15 @@ pub unsafe fn present(queue: Handle, info: *const c_void, next: QueuePresent) ->
     };
     let given = unsafe { [ST_PRESENT_ID2, ST_PRESENT_ID].into_iter().map(|t| find(original.p_next, t)).find(|p| !p.is_null()) };
     let ids: Vec<u64> = match given {
-        Some(p) => unsafe { slice((*(p as *const PresentIds)).ids, original.swapchain_count) }.to_vec(),
+        Some(p) => {
+            let given_ids = unsafe { &*(p as *const PresentIds) };
+            let slice = unsafe { slice(given_ids.ids, given_ids.count) };
+            if slice.len() != swapchains.len() || slice.contains(&0) {
+                drop(table);
+                return unsafe { next(queue, info) };
+            }
+            slice.to_vec()
+        }
         None => swapchains.iter().map(|s| table.get(s).map_or(0, |s| s.next_id)).collect(),
     };
     let infos: Vec<PresentTimingInfo> = swapchains
@@ -391,7 +449,7 @@ pub unsafe fn present(queue: Handle, info: *const c_void, next: QueuePresent) ->
         .zip(&ids)
         .map(|(s, &id)| {
             let state = table.get_mut(s).expect("checked above");
-            state.next_id = state.next_id.max(id + 1);
+            state.next_id = state.next_id.max(id.saturating_add(1));
             state.outstanding += 1;
             PresentTimingInfo {
                 s_type: ST_PRESENT_TIMING_INFO,
@@ -415,13 +473,21 @@ pub unsafe fn present(queue: Handle, info: *const c_void, next: QueuePresent) ->
     let mut patched = original;
     patched.p_next = &timings as *const PresentTimingsInfo as *const c_void;
     let result = unsafe { next(queue, (&patched as *const PresentInfo).cast()) };
+    if result < 0 {
+        let mut table = lock(&SWAPCHAINS);
+        for s in swapchains {
+            if let Some(state) = table.get_mut(s) {
+                state.outstanding = state.outstanding.saturating_sub(1);
+            }
+        }
+    }
     for &s in swapchains {
-        unsafe { collect(device, s, past_timing) };
+        unsafe { collect(key, device, s, past_timing) };
     }
     result
 }
 
-unsafe fn collect(device: Handle, swapchain: u64, past_timing: GetPastTiming) {
+unsafe fn collect(device_key: usize, device: Handle, swapchain: u64, past_timing: GetPastTiming) {
     let mut stages = [[StageTime { stage: 0, time: 0 }; 4]; REPORTS];
     let mut timings: Vec<PastTiming> = stages
         .iter_mut()
@@ -453,13 +519,17 @@ unsafe fn collect(device: Handle, swapchain: u64, past_timing: GetPastTiming) {
     if let Some(state) = lock(&SWAPCHAINS).get_mut(&swapchain) {
         state.outstanding = state.outstanding.saturating_sub(reports.len() as u32);
     }
-    record(swapchain, reports);
+    record(device_key, swapchain, reports);
 }
 
 /// The game's own vkGetPastPresentationTimingEXT: passes the reports through
 /// unchanged and records the frames on screen.
 pub unsafe extern "system" fn past_timing(device: Handle, info: *const PastInfo, props: *mut PastProperties) -> VkResult {
-    let Some(next) = lock(&DEVICES).get(&unsafe { dispatch_key(device) }).and_then(|d| d.past_timing) else {
+    if device.is_null() {
+        return ERROR_INITIALIZATION_FAILED;
+    }
+    let key = unsafe { dispatch_key(device) };
+    let Some(next) = lock(&DEVICES).get(&key).and_then(|d| d.past_timing) else {
         return ERROR_INITIALIZATION_FAILED;
     };
     let result = unsafe { next(device, info, props) };
@@ -467,13 +537,13 @@ pub unsafe extern "system" fn past_timing(device: Handle, info: *const PastInfo,
         && let (Some(info), Some(props)) = unsafe { (info.as_ref(), props.as_ref()) }
         && !props.timings.is_null()
     {
-        record(info.swapchain, unsafe { slice(props.timings, props.count) });
+        record(key, info.swapchain, unsafe { slice(props.timings, props.count) });
     }
     result
 }
 
 /// Logs the interval between consecutive frames on screen.
-fn record(swapchain: u64, reports: &[PastTiming]) {
+fn record(device_key: usize, swapchain: u64, reports: &[PastTiming]) {
     let mut shown: Vec<(u64, u32, u64)> = reports
         .iter()
         .filter(|t| t.complete != 0)
@@ -490,15 +560,41 @@ fn record(swapchain: u64, reports: &[PastTiming]) {
     }
     shown.sort_unstable_by_key(|s| s.0);
     let mut table = lock(&SWAPCHAINS);
-    let state = table.entry(swapchain).or_default();
+    let state = table.entry(swapchain).or_insert_with(|| Swapchain { device_key, ..Default::default() });
     for frame in shown {
         if let Some((id, stage, time)) = state.last
-            && frame.0 == id + 1
+            && id.checked_add(1) == Some(frame.0)
             && frame.1 == stage
             && let Some(interval) = frame.2.checked_sub(time).and_then(|ns| u32::try_from(ns).ok())
         {
             framewarden_pacing::shown(interval);
         }
         state.last = Some(frame);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swapchain_create_info_matches_vulkan_c_abi() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of::<SwapchainCreateInfo>(), 104);
+        #[cfg(all(target_pointer_width = "32", target_os = "linux"))]
+        assert_eq!(std::mem::size_of::<SwapchainCreateInfo>(), 84);
+    }
+
+    #[test]
+    fn device_destroyed_cleans_up_swapchains() {
+        let key = 0xDEAD_BEEF;
+        let sc = 0x1234_5678_u64;
+        lock(&SWAPCHAINS).insert(sc, Swapchain { device_key: key, ..Default::default() });
+        device_destroyed(key);
+        if *ENABLED {
+            assert!(!lock(&SWAPCHAINS).contains_key(&sc));
+        } else {
+            lock(&SWAPCHAINS).remove(&sc);
+        }
     }
 }

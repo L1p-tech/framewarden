@@ -18,13 +18,30 @@ pub fn is_helper(name: &str) -> bool {
 /// live log; the one that presented last wins over helpers that only load
 /// Vulkan, such as store overlays.
 #[cfg(unix)]
-pub fn running() -> Option<String> {
+pub fn running(auto_steam: bool) -> Option<String> {
     use std::fs;
     use std::path::Path;
-    // Processes that set FRAMEWARDEN=1, or that run as a Steam game (SteamGameId),
-    // get the layer (see layer/src/auto.rs).
+    // Fast path: a process actively writing a live frame log definitely has
+    // Framewarden's layer active, avoiding /proc/*/environ and /proc/*/maps scans.
+    let active = live::presenting()
+        .into_iter()
+        .filter_map(|(t, path)| {
+            let pid = live::pid(&path)?;
+            let name = process_name(&Path::new("/proc").join(pid.to_string()))?;
+            (!is_helper(&name)).then_some((t, name))
+        })
+        .max_by_key(|(t, _)| *t)
+        .map(|(_, name)| name);
+    if active.is_some() {
+        return active;
+    }
+
+    // Fallback when a game has loaded the layer but hasn't presented recently.
+    // Only match SteamGameId when auto_steam is on, so opted-out Steam games
+    // aren't misreported if glibc kept the cdylib mapped after negotiation failed.
     let wants_layer = |v: &[u8]| {
-        v == b"FRAMEWARDEN=1" || v.strip_prefix(b"SteamGameId=").is_some_and(|id| !id.is_empty() && id != b"0")
+        v == b"FRAMEWARDEN=1"
+            || (auto_steam && v.strip_prefix(b"SteamGameId=").is_some_and(|id| !id.is_empty() && id != b"0"))
     };
     /// The layer is loaded only into processes that use Vulkan, which skips
     /// the launcher shells, Proton and wine helpers that inherit the variable.
@@ -73,7 +90,7 @@ fn process_name(dir: &std::path::Path) -> Option<String> {
 /// front wins, so a game left running in the background does not take the
 /// limit over; otherwise the one that presented last.
 #[cfg(windows)]
-pub fn running() -> Option<String> {
+pub fn running(_auto_steam: bool) -> Option<String> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
     let mut front = 0;
     unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut front) };

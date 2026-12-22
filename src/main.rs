@@ -48,7 +48,7 @@ const SUGGEST_WINDOW: Duration = Duration::from_millis(live::WINDOW_MS as u64);
 const SUGGEST_WINDOWS: u32 = 4;
 
 enum Suggest {
-    Measuring { started: Instant, was_enabled: bool, windows: u32, frames: Vec<f64> },
+    Measuring { started: Instant, last_sample: Option<Instant>, was_enabled: bool, windows: u32, frames: Vec<f64> },
     Done(session::Suggestion),
     Failed(&'static str),
 }
@@ -211,15 +211,21 @@ impl App {
     /// Takes the next window of the live graph while the limit search runs, and
     /// ends it with the result, or without one when the game closes.
     fn advance_suggestion(&mut self) {
-        let Some(Suggest::Measuring { started, was_enabled, windows, frames }) = &mut self.suggest else { return };
+        let Some(Suggest::Measuring { started, last_sample, was_enabled, windows, frames }) = &mut self.suggest else { return };
         let was_enabled = *was_enabled;
         let Some((live, _)) = &self.live else {
             self.settings.enabled = was_enabled;
             self.suggest = Some(Suggest::Failed("The game closed before the measurement was done."));
+            self.save_if_due(true);
             return;
         };
-        if started.elapsed() >= SUGGEST_WARMUP + SUGGEST_WINDOW * (*windows + 1) {
+        let due = match *last_sample {
+            None => started.elapsed() >= SUGGEST_WARMUP + SUGGEST_WINDOW,
+            Some(t) => t.elapsed() >= SUGGEST_WINDOW,
+        };
+        if due {
             frames.extend_from_slice(live);
+            *last_sample = Some(Instant::now());
             *windows += 1;
         }
         if *windows < SUGGEST_WINDOWS {
@@ -230,13 +236,20 @@ impl App {
             Some(s) => Suggest::Done(s),
             None => Suggest::Failed("The measurement did not give a usable limit. Try again while the game is busy."),
         });
+        self.save_if_due(true);
     }
 
     fn cancel_suggestion(&mut self) {
-        if let Some(Suggest::Measuring { was_enabled, .. }) = &self.suggest {
+        let was_measuring = if let Some(Suggest::Measuring { was_enabled, .. }) = &self.suggest {
             self.settings.enabled = *was_enabled;
-        }
+            true
+        } else {
+            false
+        };
         self.suggest = None;
+        if was_measuring {
+            self.save_if_due(true);
+        }
     }
 
     fn suggest_ui(&mut self, ui: &mut egui::Ui) {
@@ -256,9 +269,12 @@ impl App {
                 }
             }
             None => {}
-            Some(Suggest::Measuring { started, .. }) => {
-                let total = (SUGGEST_WARMUP + SUGGEST_WINDOW * SUGGEST_WINDOWS).as_secs();
-                let left = total.saturating_sub(started.elapsed().as_secs());
+            Some(Suggest::Measuring { started, last_sample, windows, .. }) => {
+                let remaining_windows = SUGGEST_WINDOWS.saturating_sub(*windows);
+                let left = match last_sample {
+                    None => (SUGGEST_WARMUP + SUGGEST_WINDOW * SUGGEST_WINDOWS).saturating_sub(started.elapsed()).as_secs(),
+                    Some(t) => (SUGGEST_WINDOW * remaining_windows).saturating_sub(t.elapsed()).as_secs(),
+                };
                 ui.label(RichText::new(format!("Measuring without a limit … {left} s. Play a busy scene.")).color(theme::CAUTION));
                 if ui.small_button("Cancel").clicked() {
                     action = Some(Action::Cancel);
@@ -287,14 +303,22 @@ impl App {
         });
         match action {
             Some(Action::Start) => {
-                self.suggest = Some(Suggest::Measuring { started: Instant::now(), was_enabled: self.settings.enabled, windows: 0, frames: Vec::new() });
+                self.suggest = Some(Suggest::Measuring {
+                    started: Instant::now(),
+                    last_sample: None,
+                    was_enabled: self.settings.enabled,
+                    windows: 0,
+                    frames: Vec::new(),
+                });
                 self.settings.enabled = false;
+                self.save_if_due(true);
             }
             Some(Action::Cancel) => self.cancel_suggestion(),
             Some(Action::Apply(fps)) => {
                 self.settings.fps = config::clamp_fps(fps);
                 self.settings.enabled = true;
                 self.suggest = None;
+                self.save_if_due(true);
             }
             None => {}
         }
@@ -311,7 +335,7 @@ impl App {
         self.gpu_busy = busy.map(|b| self.gpu_busy.map_or(b, |avg| avg * 0.7 + b * 0.3));
         self.live_file = live::find();
         self.adopt_external_change();
-        let game = game::running();
+        let game = game::running(self.settings.auto_steam);
         if game != self.game {
             if let Some(g) = &game {
                 match self.games.get(g) {
@@ -323,18 +347,18 @@ impl App {
         }
         let Some((path, modified)) = session::newest_log(&self.paths.log_dir) else { return };
         let is_new = self.session.as_ref().is_none_or(|s| s.path != path || s.modified != modified);
-        if is_new {
-            if let Some(s) = session::load(&path, modified, self.target()) {
-                self.session = Some(s);
-            }
+        if is_new
+            && let Some(s) = session::load(&path, modified, self.target())
+        {
+            self.session = Some(s);
         }
     }
 
     /// Picks up what the background thread found.
     #[cfg(windows)]
     fn sync_agent(&mut self) {
-        self.notice = self.agent.notice.lock().unwrap().clone();
-        if let Some(e) = self.agent.error.lock().unwrap().take() {
+        self.notice = self.agent.notice.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(e) = self.agent.error.lock().unwrap_or_else(|e| e.into_inner()).take() {
             self.error = Some(e);
         }
     }
@@ -354,10 +378,10 @@ impl App {
     }
 
     fn remember_current_fps(&mut self) {
-        if let Some(g) = self.game.clone() {
-            if self.games.get(&g) != Some(&self.settings.fps) {
-                self.remember_fps(g);
-            }
+        if let Some(g) = self.game.clone()
+            && self.games.get(&g) != Some(&self.settings.fps)
+        {
+            self.remember_fps(g);
         }
     }
 
@@ -451,8 +475,10 @@ impl App {
                 }
                 (None, _) => {
                     ui.label(RichText::new("No game running").color(theme::DIM))
-                        .on_hover_text(if LINUX {
+                        .on_hover_text(if LINUX && s.auto_steam {
                             "Start a Steam game; Framewarden limits it by itself. Games outside Steam need the launch option from the settings."
+                        } else if LINUX {
+                            "Start a game with the launch option from the settings, or enable \"Limit every Steam game\" in the settings."
                         } else {
                             "Start a Vulkan or a 64-bit Direct3D 10, 11 or 12 game; Framewarden finds it when its window is in front."
                         });
@@ -553,7 +579,13 @@ impl App {
             };
             let Some((frametimes, stats)) = data else {
                 ui.centered_and_justified(|ui| {
-                    let hint = if LINUX { "Start a Steam game. Games outside Steam need the launch option from the settings." } else { "Start a game. Framewarden finds it when its window is in front." };
+                    let hint = if LINUX && self.settings.auto_steam {
+                        "Start a Steam game. Games outside Steam need the launch option from the settings."
+                    } else if LINUX {
+                        "Add the launch option from the settings to a game, or turn on \"Limit every Steam game\"."
+                    } else {
+                        "Start a game. Framewarden finds it when its window is in front."
+                    };
                     ui.label(RichText::new(hint).color(theme::DIM));
                 });
                 return;
@@ -619,9 +651,16 @@ impl App {
             // Labelled presets go first among equal values, so they survive dedup_by_key.
             if let Some(d) = &display {
                 let hz = d.hz();
-                presets.push((hz / 4, format!("{} (Hz/4)", hz / 4), "A quarter of the refresh rate: every frame stays on screen for exactly four refreshes"));
-                presets.push((hz / 3, format!("{} (Hz/3)", hz / 3), "A third of the refresh rate: every frame stays on screen for exactly three refreshes"));
-                presets.push((hz / 2, format!("{} (Hz/2)", hz / 2), "Half the refresh rate: even pacing without VRR"));
+                for (div, label, hint) in [
+                    (4, "Hz/4", "A quarter of the refresh rate: every frame stays on screen for exactly four refreshes"),
+                    (3, "Hz/3", "A third of the refresh rate: every frame stays on screen for exactly three refreshes"),
+                    (2, "Hz/2", "Half the refresh rate: even pacing without VRR"),
+                ] {
+                    if hz % div == 0 {
+                        let fps = hz / div;
+                        presets.push((fps, format!("{fps} ({label})"), hint));
+                    }
+                }
                 presets.push((d.vrr_cap(), format!("{} (VRR)", d.vrr_cap()), "Just below the refresh rate so FreeSync never turns off"));
                 presets.push((hz, format!("{hz} (Hz)"), "Same as the refresh rate"));
             }
@@ -843,26 +882,7 @@ impl App {
             }).size(11.0).color(theme::DIM));
         });
     }
-}
-
-impl eframe::App for App {
-    /// Also runs while the window is minimized, so the per-game FPS and the
-    /// settings keep following the game.
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if std::mem::take(&mut self.minimize) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-        }
-        if self.last_scan.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
-            self.scan();
-        }
-        #[cfg(windows)]
-        self.sync_agent();
-        self.save_if_due(false);
-        // Keep polling for new logs and pending saves without burning CPU.
-        ctx.request_repaint_after(Duration::from_millis(250));
-    }
-
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn refresh_live(&mut self) {
         let read = self.live_file.as_deref().and_then(live::read_with_shown);
         let previous = self.live.take();
         let previous_shown = self.shown.take();
@@ -889,7 +909,29 @@ impl eframe::App for App {
             (None, Some(previous)) => self.last_live = Some(previous),
             (None, None) => {}
         }
+    }
+}
+
+impl eframe::App for App {
+    /// Also runs while the window is minimized, so the per-game FPS, limit
+    /// measurements and settings keep following the game.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if std::mem::take(&mut self.minimize) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+        if self.last_scan.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+            self.scan();
+        }
+        #[cfg(windows)]
+        self.sync_agent();
+        self.refresh_live();
         self.advance_suggestion();
+        self.save_if_due(false);
+        // Keep polling for new logs and pending saves without burning CPU.
+        ctx.request_repaint_after(Duration::from_millis(250));
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::BG).inner_margin(Margin::same(12)))
@@ -925,15 +967,18 @@ const FPS_STEP: u32 = 5;
 /// window within a second. --install sets up the layer manifests and hotkeys
 /// without opening the window.
 fn run_command(cmd: &str) -> i32 {
+    if cmd == "--install" {
+        return match install::layer().and_then(|()| install::kde_shortcuts()) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        };
+    }
     let paths = Paths::new();
     let mut s = config::load(&paths.config_file);
     match cmd {
-        "--install" => {
-            if let Err(e) = install::layer().and_then(|()| install::kde_shortcuts()) {
-                eprintln!("{e}");
-                return 1;
-            }
-        }
         "--toggle" => s.enabled = !s.enabled,
         "--fps-up" => s.fps = config::clamp_fps(s.fps + FPS_STEP),
         "--fps-down" => s.fps = config::clamp_fps(s.fps.saturating_sub(FPS_STEP)),

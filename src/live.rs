@@ -71,13 +71,14 @@ pub fn presenting() -> Vec<(SystemTime, PathBuf)> {
     let Ok(entries) = fs::read_dir(dir()) else { return Vec::new() };
     let mut logs = Vec::new();
     for path in entries.flatten().map(|e| e.path()) {
-        if pid(&path).is_none() {
+        let Some(p) = pid(&path) else {
             continue;
-        }
+        };
         let Some(last) = last_frame(&path) else { continue };
-        if age(last) > STALE && !pid(&path).is_some_and(alive) {
+        let elapsed = age(last);
+        if elapsed > STALE && !alive(p) {
             let _ = fs::remove_file(&path);
-        } else if age(last) <= FRESH {
+        } else if elapsed <= FRESH {
             logs.push((last, path));
         }
     }
@@ -131,13 +132,18 @@ fn parse(data: &[u8]) -> Option<(SystemTime, Vec<f64>, Vec<f64>)> {
         _ => return None,
     };
     let slots = u32::from_le_bytes(data.get(4..8)?.try_into().ok()?) as u64;
+    if slots == 0 {
+        return None;
+    }
     let count = u64::from_le_bytes(data.get(8..16)?.try_into().ok()?);
     let last = UNIX_EPOCH + Duration::from_millis(u64::from_le_bytes(data.get(16..24)?.try_into().ok()?));
-    let ring_len = slots as usize * 4;
-    let frames = ring(data.get(header_len..header_len + ring_len)?, slots, count)?;
+    let ring_len = usize::try_from(slots).ok()?.checked_mul(4)?;
+    let frames_end = header_len.checked_add(ring_len)?;
+    let frames = ring(data.get(header_len..frames_end)?, slots, count)?;
     let shown = if header_len == HEADER_LEN_3 {
         let shown_count = u64::from_le_bytes(data.get(24..32)?.try_into().ok()?);
-        ring(data.get(header_len + ring_len..header_len + 2 * ring_len)?, slots, shown_count)?
+        let shown_end = frames_end.checked_add(ring_len)?;
+        ring(data.get(frames_end..shown_end)?, slots, shown_count)?
     } else {
         Vec::new()
     };
@@ -210,6 +216,7 @@ mod tests {
     fn rejects_foreign_files() {
         assert_eq!(parse(b"nope"), None);
         assert_eq!(parse(&file(4, &[1_000_000])[..28]), None);
+        assert_eq!(parse(&file(0, &[])), None);
     }
 
     #[test]

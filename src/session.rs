@@ -105,10 +105,11 @@ pub fn suggest_limit(frametimes: &[f64], display: Option<&crate::display::Displa
     let fixed_refresh = display.filter(|d| d.vrr == Some(false));
     if let Some(d) = fixed_refresh {
         let hz = d.hz();
-        let fps = (1..=8).map(|k| hz / k).find(|&f| f as f64 <= holds && f >= 20)?;
+        let fps = (1..=8).filter(|k| hz % k == 0).map(|k| hz / k).find(|&f| f as f64 <= holds && f >= 20)?;
         return Some(Suggestion { fps, holds, divisor: true });
     }
-    let cap = display.map_or(u32::MAX, |d| d.vrr_cap());
+    let max_fps = *crate::config::FPS_RANGE.end();
+    let cap = display.map_or(max_fps, |d| d.vrr_cap().min(max_fps));
     let fps = (holds.floor() as u32).min(cap) / 5 * 5;
     (fps >= 20).then_some(Suggestion { fps, holds, divisor: false })
 }
@@ -163,7 +164,7 @@ pub fn prune(dir: &Path, keep: usize) {
         .filter(|e| e.file_name().to_string_lossy().ends_with(".csv"))
         .filter_map(|e| Some((e.path(), e.metadata().ok()?.modified().ok()?)))
         .collect();
-    logs.sort_by(|a, b| b.1.cmp(&a.1));
+    logs.sort_by_key(|a| std::cmp::Reverse(a.1));
     // Each measurement produces two files (log + summary).
     for (path, _) in logs.into_iter().skip(keep * 2) {
         let _ = fs::remove_file(path);
@@ -215,9 +216,14 @@ fps,frametime,cpu_load,gpu_load,elapsed\n\
         assert_eq!((vrr.fps, vrr.divisor), (165, false));
         let fixed = suggest_limit(&steady, Some(&display(Some(false)))).unwrap();
         assert_eq!((fixed.fps, fixed.divisor), (90, true));
+        // 165 Hz is divisible by 3 (55) but not by 2 (82.5).
+        let display_165 = Display { name: "DP-1".to_owned(), refresh: 165.0, vrr: Some(false) };
+        let fixed_165 = suggest_limit(&vec![10.0; 600], Some(&display_165)).unwrap();
+        assert_eq!((fixed_165.fps, fixed_165.divisor), (55, true));
         let fast = vec![2.0; 600];
         assert_eq!(suggest_limit(&fast, Some(&display(Some(true)))).unwrap().fps, 170);
         assert_eq!(suggest_limit(&fast, None).unwrap().fps, 500);
+        assert_eq!(suggest_limit(&vec![1.0; 600], None).unwrap().fps, 500);
         let mut hitches = vec![8.0; 600];
         hitches.extend([40.0; 4]);
         assert_eq!(suggest_limit(&hitches, Some(&display(None))).unwrap().fps, 125);

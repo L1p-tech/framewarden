@@ -19,11 +19,12 @@ pub fn wanted() -> bool {
     if explicit || !steam_game {
         return decide(explicit, steam_game, true, false);
     }
-    // Proton and the Steam runtime tell where the game is installed; native games run from there.
-    let install = std::env::var_os("STEAM_COMPAT_INSTALL_PATH")
-        .map(PathBuf::from)
-        .or_else(|| std::env::current_exe().ok()?.parent().map(PathBuf::from));
-    let anti_cheat = install.is_some_and(|dir| known::anti_cheat(&[], &dir.join("game.exe")).is_some());
+    // Proton and the Steam runtime point STEAM_COMPAT_INSTALL_PATH at the game's
+    // install root directly; native games may live in a subfolder like Binaries/.
+    let anti_cheat = match std::env::var_os("STEAM_COMPAT_INSTALL_PATH").filter(|v| !v.is_empty()) {
+        Some(dir) => known::anti_cheat_in_dir(&PathBuf::from(dir)).is_some(),
+        None => std::env::current_exe().ok().is_some_and(|exe| known::anti_cheat(&[], &exe).is_some()),
+    };
     decide(explicit, steam_game, framewarden_pacing::automatic(), anti_cheat)
 }
 

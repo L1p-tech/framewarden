@@ -62,13 +62,20 @@ fn shared_dir() -> PathBuf {
 
 fn control_backup() -> Option<PathBuf> {
     let config = if cfg!(windows) {
-        std::env::var_os("APPDATA").map(PathBuf::from)
+        std::env::var_os("APPDATA").filter(|v| !v.is_empty()).map(PathBuf::from)
     } else {
         std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+            .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|home| PathBuf::from(home).join(".config")))
     }?;
     Some(config.join("framewarden").join("limit.conf"))
+}
+
+fn read_control() -> String {
+    fs::read_to_string(shared_dir().join("framewarden.control"))
+        .or_else(|e| control_backup().map_or(Err(e), fs::read_to_string))
+        .unwrap_or_default()
 }
 
 fn unix_millis() -> u64 {
@@ -124,7 +131,7 @@ impl Recorder {
     fn frame(&mut self) {
         let now = Instant::now();
         let Some(last) = self.last.replace(now) else { return };
-        let nanos = u32::try_from((now - last).as_nanos()).unwrap_or(u32::MAX);
+        let nanos = u32::try_from(now.saturating_duration_since(last).as_nanos()).unwrap_or(u32::MAX);
         let slot = self.frames % SLOTS as u64;
         write_at(&self.file, &nanos.to_le_bytes(), HEADER_LEN + slot * 4);
         self.frames += 1;
@@ -154,10 +161,7 @@ impl Limiter {
             return;
         }
         self.checked = Some(Instant::now());
-        let control = fs::read_to_string(shared_dir().join("framewarden.control"))
-            .or_else(|e| control_backup().map_or(Err(e), fs::read_to_string))
-            .unwrap_or_default();
-        self.apply(&control);
+        self.apply(&read_control());
     }
 
     fn apply(&mut self, control: &str) {
@@ -170,7 +174,7 @@ impl Limiter {
                 _ => {}
             }
         }
-        self.fps = (enabled && fps >= 1.0).then(|| fps.round() as u32);
+        self.fps = (enabled && fps.is_finite() && fps >= 1.0 && fps <= u32::MAX as f64).then(|| fps.round() as u32);
         self.interval = self.fps.map(|_| Duration::from_secs_f64(1.0 / fps));
         self.early = early;
     }
@@ -253,10 +257,7 @@ pub fn pause() {
 /// Whether the control file lets the layer take part in every Steam game, not
 /// only in games started with FRAMEWARDEN=1. Off unless it says `steam=1`.
 pub fn automatic() -> bool {
-    let control = fs::read_to_string(shared_dir().join("framewarden.control"))
-        .or_else(|e| control_backup().map_or(Err(e), fs::read_to_string))
-        .unwrap_or_default();
-    control.lines().any(|l| l.split_once('=').is_some_and(|(k, v)| k.trim() == "steam" && v.trim() == "1"))
+    read_control().lines().any(|l| l.split_once('=').is_some_and(|(k, v)| k.trim() == "steam" && v.trim() == "1"))
 }
 
 /// Whether another copy of this crate in the same process, the Vulkan layer,
@@ -297,6 +298,10 @@ mod tests {
         assert_eq!(l.interval, Some(Duration::from_secs_f64(1.0 / 90.0)));
         l.apply("enabled=0\nfps=90\nmethod=late\n");
         assert_eq!((l.fps, l.interval, l.early), (None, None, false));
+        l.apply("enabled=1\nfps=inf\n");
+        assert_eq!((l.fps, l.interval), (None, None));
+        l.apply("enabled=1\nfps=NaN\n");
+        assert_eq!((l.fps, l.interval), (None, None));
         l.apply("garbage");
         assert_eq!(l.fps, None);
     }
@@ -321,9 +326,9 @@ mod tests {
         let mut l = Limiter::new();
         l.apply("enabled=1\nfps=90\n");
         l.checked = Some(Instant::now());
-        *lock(&LIMITER) = l;
-        assert_eq!(hand_to_driver(0), Some(90));
-        assert_eq!(hand_to_driver(60), Some(60));
-        assert!(lock(&LIMITER).driver_limits());
+        let prev = std::mem::replace(&mut *lock(&LIMITER), l);
+        let result = (hand_to_driver(0), hand_to_driver(60), lock(&LIMITER).driver_limits());
+        *lock(&LIMITER) = prev;
+        assert_eq!(result, (Some(90), Some(60), true));
     }
 }
