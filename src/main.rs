@@ -912,6 +912,14 @@ impl App {
     }
 }
 
+// Frame lifecycle:
+// - `logic()` runs before every `ui()` frame AND every 250 ms while minimized.
+//   It handles all background state updates: 1 s process/GPU/session scan,
+//   Windows `agent` notices/errors, reading the live frame ring buffer,
+//   advancing "Find best limit" sampling, and debounced config writes (`SAVE_DELAY`).
+// - `ui()` only draws the already-updated state and requests 60 FPS (`LIVE_REPAINT`)
+//   while the live graph is actually visible.
+// - `on_exit()` cancels any running measurement and flushes pending saves immediately.
 impl eframe::App for App {
     /// Also runs while the window is minimized, so the per-game FPS, limit
     /// measurements and settings keep following the game.

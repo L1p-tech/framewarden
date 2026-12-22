@@ -101,15 +101,19 @@ pub fn suggest_limit(frametimes: &[f64], display: Option<&crate::display::Displa
     }
     let mut sorted = frametimes.to_vec();
     sorted.sort_by(|a, b| a.total_cmp(b));
+    // 99th-percentile slowest frame time: ignores the worst 1% hitches so a few
+    // shader/loading spikes don't drag the suggested limit artificially low.
     let holds = fps(sorted[sorted.len() * 99 / 100]);
     let fixed_refresh = display.filter(|d| d.vrr == Some(false));
     if let Some(d) = fixed_refresh {
         let hz = d.hz();
+        // Only exact integer divisors of the refresh rate avoid uneven 1/2-refresh judder.
         let fps = (1..=8).filter(|k| hz % k == 0).map(|k| hz / k).find(|&f| f as f64 <= holds && f >= 20)?;
         return Some(Suggestion { fps, holds, divisor: true });
     }
     let max_fps = *crate::config::FPS_RANGE.end();
     let cap = display.map_or(max_fps, |d| d.vrr_cap().min(max_fps));
+    // Round down to a clean 5-FPS step so the suggested value is easy to read and adjust.
     let fps = (holds.floor() as u32).min(cap) / 5 * 5;
     (fps >= 20).then_some(Suggestion { fps, holds, divisor: false })
 }
@@ -124,9 +128,13 @@ pub fn on_refresh_grid(shown: &[f64], refresh_hz: f64, target_fps: u32) -> f64 {
     }
     let refresh = 1000.0 / refresh_hz;
     let target = 1000.0 / target_fps as f64;
+    // Skip when the target frame time itself sits within 1 ms of a refresh multiple:
+    // frames would land on the refresh grid even with VRR active.
     if (target - (target / refresh).round() * refresh).abs() < 1.0 {
         return 0.0;
     }
+    // Count frames that snapped tightly (< 0.35 ms) onto an integer refresh multiple
+    // while missing the requested target interval by more than 1 ms.
     let snapped = shown.iter().filter(|&&ms| {
         let refreshes = (ms / refresh).round();
         refreshes >= 1.0 && (ms - refreshes * refresh).abs() < 0.35 && (ms - target).abs() > 1.0

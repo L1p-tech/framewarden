@@ -26,31 +26,40 @@ type GetPastTiming = unsafe extern "system" fn(Handle, *const PastInfo, *mut Pas
 
 const TIMING_EXT: &CStr = c"VK_EXT_present_timing";
 const ID2_EXT: &CStr = c"VK_KHR_present_id2";
-const ST_TIMING_FEATURES: i32 = 1000208000;
-const ST_TIME_DOMAIN_PROPERTIES: i32 = 1000208002;
-const ST_PRESENT_TIMINGS_INFO: i32 = 1000208003;
-const ST_PRESENT_TIMING_INFO: i32 = 1000208004;
-const ST_PAST_INFO: i32 = 1000208005;
-const ST_PAST_PROPERTIES: i32 = 1000208006;
-const ST_PAST: i32 = 1000208007;
-const ST_PRESENT_ID: i32 = 1000294000;
-const ST_PRESENT_ID2: i32 = 1000479001;
-const ST_ID2_FEATURES: i32 = 1000479002;
-const SWAPCHAIN_PRESENT_ID_2: u32 = 0x40;
-const SWAPCHAIN_PRESENT_TIMING: u32 = 0x200;
-const STAGE_QUEUE_OPERATIONS_END: u32 = 1;
-const STAGE_REQUEST_DEQUEUED: u32 = 2;
-const STAGE_FIRST_PIXEL_OUT: u32 = 4;
-const STAGE_FIRST_PIXEL_VISIBLE: u32 = 8;
+
+// VkStructureType values from vulkan_core.h:
+// VK_EXT_present_timing (extension #209: 1000208000..1000208007)
+const ST_TIMING_FEATURES: i32 = 1000208000; // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT
+const ST_TIME_DOMAIN_PROPERTIES: i32 = 1000208002; // VK_STRUCTURE_TYPE_SWAPCHAIN_TIME_DOMAIN_PROPERTIES_EXT
+const ST_PRESENT_TIMINGS_INFO: i32 = 1000208003; // VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT
+const ST_PRESENT_TIMING_INFO: i32 = 1000208004; // VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT
+const ST_PAST_INFO: i32 = 1000208005; // VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_INFO_EXT
+const ST_PAST_PROPERTIES: i32 = 1000208006; // VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_PROPERTIES_EXT
+const ST_PAST: i32 = 1000208007; // VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_EXT
+// VK_KHR_present_id (#295) & VK_KHR_present_id2 (#480)
+const ST_PRESENT_ID: i32 = 1000294000; // VK_STRUCTURE_TYPE_PRESENT_ID_KHR
+const ST_PRESENT_ID2: i32 = 1000479001; // VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR
+const ST_ID2_FEATURES: i32 = 1000479002; // VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR
+
+// VkSwapchainCreateFlagBitsKHR bits needed to enable present timing reports.
+const SWAPCHAIN_PRESENT_ID_2: u32 = 0x40; // VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR
+const SWAPCHAIN_PRESENT_TIMING: u32 = 0x200; // VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_KHR
+
+// VkPresentStageFlagBitsEXT bits reported in VkPastPresentationTimingEXT.
+const STAGE_QUEUE_OPERATIONS_END: u32 = 1; // VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT
+const STAGE_REQUEST_DEQUEUED: u32 = 2; // VK_PRESENT_STAGE_REQUEST_DEQUEUED_BIT_EXT
+const STAGE_FIRST_PIXEL_OUT: u32 = 4; // VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT
+const STAGE_FIRST_PIXEL_VISIBLE: u32 = 8; // VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT_EXT
 /// Stages that tell when the frame left for the screen, best first. Under
 /// Xwayland only the moment the compositor takes the frame is reported.
 const SHOWN_STAGES: [u32; 3] = [STAGE_FIRST_PIXEL_OUT, STAGE_FIRST_PIXEL_VISIBLE, STAGE_REQUEST_DEQUEUED];
-const TIME_DOMAIN_CLOCK_MONOTONIC: i32 = 1;
+const TIME_DOMAIN_CLOCK_MONOTONIC: i32 = 1; // VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR
 /// Reports the driver keeps per swapchain before presents fail.
 const QUEUE_SIZE: u32 = 64;
 /// Presents without timing requests while this many reports are still out,
 /// e.g. while the window is hidden and the compositor shows nothing.
 const MAX_OUTSTANDING: u32 = 48;
+/// Batch size when draining completed reports via vkGetPastPresentationTimingEXT.
 const REPORTS: usize = 16;
 
 #[repr(C)]
@@ -228,11 +237,19 @@ static ENABLED: LazyLock<bool> =
 static DEVICES: LazyLock<Mutex<HashMap<usize, Device>>> = LazyLock::new(Default::default);
 static SWAPCHAINS: LazyLock<Mutex<HashMap<u64, Swapchain>>> = LazyLock::new(Default::default);
 
+/// Converts a nullable Vulkan `(ptr, count)` pair into a Rust slice.
+///
+/// # Safety
+/// If `ptr` is non-null and `len > 0`, `ptr` must point to `len` properly aligned,
+/// initialized `T` values that remain valid for `'a`.
 unsafe fn slice<'a, T>(ptr: *const T, len: u32) -> &'a [T] {
     if ptr.is_null() || len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(ptr, len as usize) } }
 }
 
 /// The struct of this type in a pNext chain, or null.
+///
+/// # Safety
+/// Every node reachable from `p` must begin with a valid `(VkStructureType, *const c_void)` header.
 unsafe fn find(mut p: *const c_void, s_type: i32) -> *const c_void {
     while !p.is_null() {
         let header = p as *const PresentIds;
@@ -253,8 +270,13 @@ pub unsafe fn game_times(info: *const c_void) -> bool {
     !features.is_null() && unsafe { (*features).present_timing } != 0
 }
 
-/// A device create info with present timing and present id 2 turned on. The
-/// boxes and the list keep the pointers in `info` alive.
+/// A device create info with present timing and present id 2 turned on.
+///
+/// Ownership invariant: `info.extensions` points into `_extensions` and
+/// `info.p_next` points to `*_timing` (which may chain into `*_id2`). Because
+/// heap allocations of `Vec` and `Box` have stable addresses even if
+/// `PatchedDevice` is moved, the pointers stay valid as long as this struct is
+/// alive and none of the backing fields are mutated.
 pub struct PatchedDevice {
     pub info: DeviceCreateInfo,
     _extensions: Vec<*const c_char>,
@@ -290,6 +312,7 @@ pub unsafe fn patch_device(physical: Handle, info: *const c_void, enumerate: Opt
             extensions.push(name.as_ptr());
         }
     }
+    // Box both feature structs so their heap addresses remain valid after returning `PatchedDevice`.
     let mut id2 = Box::new(Id2Features { s_type: ST_ID2_FEATURES, p_next: original.p_next as *mut c_void, present_id2: 1 });
     let timing = Box::new(TimingFeatures {
         s_type: ST_TIMING_FEATURES,
@@ -463,6 +486,9 @@ pub unsafe fn present(queue: Handle, info: *const c_void, next: QueuePresent) ->
         })
         .collect();
     drop(table);
+    // SAFETY: `ids`, `infos`, `id2`, and `timings` all live on the stack for the
+    // entire synchronous `next(queue, ...)` call; Vulkan drivers do not retain
+    // pointers into `VkPresentInfoKHR` after `vkQueuePresentKHR` returns.
     let id2 = PresentIds { s_type: ST_PRESENT_ID2, p_next: original.p_next, count: original.swapchain_count, ids: ids.as_ptr() };
     let timings = PresentTimingsInfo {
         s_type: ST_PRESENT_TIMINGS_INFO,

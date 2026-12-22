@@ -40,13 +40,14 @@ type DestroyDevice = unsafe extern "system" fn(Handle, *const c_void);
 type QueuePresent = unsafe extern "system" fn(Handle, *const c_void) -> VkResult;
 type AntiLagUpdate = unsafe extern "system" fn(Handle, *const AntiLagData);
 
-const SUCCESS: VkResult = 0;
-const ERROR_INITIALIZATION_FAILED: VkResult = -3;
-const STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO: i32 = 47;
-const STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO: i32 = 48;
-const LAYER_LINK_INFO: i32 = 0;
-const LAYER_NEGOTIATE_INTERFACE_STRUCT: i32 = 1;
-const ANTI_LAG_MODE_ON: i32 = 1;
+// Vulkan loader and extension constants (vulkan_core.h / vk_layer.h).
+const SUCCESS: VkResult = 0; // VK_SUCCESS
+const ERROR_INITIALIZATION_FAILED: VkResult = -3; // VK_ERROR_INITIALIZATION_FAILED
+const STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO: i32 = 47; // VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO
+const STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO: i32 = 48; // VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO
+const LAYER_LINK_INFO: i32 = 0; // VK_LAYER_LINK_INFO
+const LAYER_NEGOTIATE_INTERFACE_STRUCT: i32 = 1; // LAYER_NEGOTIATE_INTERFACE_STRUCT
+const ANTI_LAG_MODE_ON: i32 = 1; // VK_ANTI_LAG_MODE_ON_AMD
 
 #[repr(C)]
 struct ChainHeader {
@@ -122,12 +123,21 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Reads the loader's dispatch-table pointer stored in the first machine word
+/// of every Vulkan dispatchable handle (VkInstance, VkPhysicalDevice, VkDevice, VkQueue).
+///
+/// # Safety
+/// `handle` must be a non-null, live Vulkan dispatchable handle.
 unsafe fn dispatch_key(handle: Handle) -> usize {
     unsafe { *(handle as *const usize) }
 }
 
 /// Finds the loader's link info in a create info's pNext chain.
 /// Only links that lead somewhere count.
+///
+/// # Safety
+/// `create_info`, if non-null, must point to a valid Vulkan struct whose `pNext`
+/// chain consists of properly aligned, readable `VkBaseOutStructure`-compatible nodes.
 unsafe fn link_info(create_info: *const c_void, s_type: i32) -> Option<&'static mut LayerCreateInfo> {
     if create_info.is_null() {
         return None;
@@ -152,6 +162,8 @@ unsafe extern "system" fn create_instance(info: *const c_void, alloc: *const c_v
     let Some(link) = (unsafe { link_info(info, STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO) }) else {
         return ERROR_INITIALIZATION_FAILED;
     };
+    // Per the Vulkan loader-layer protocol, consume our link node by advancing
+    // `layer_info` to `next` before delegating down the chain.
     let layer = link.layer_info as *mut InstanceLink;
     let next_gipa = unsafe { (*layer).next_get_instance_proc_addr };
     link.layer_info = unsafe { (*layer).next } as *mut c_void;
@@ -159,6 +171,8 @@ unsafe extern "system" fn create_instance(info: *const c_void, alloc: *const c_v
     let Some(next_create) = (unsafe { next_gipa(null_mut(), c"vkCreateInstance".as_ptr()) }) else {
         return ERROR_INITIALIZATION_FAILED;
     };
+    // SAFETY: `next_gipa` returned the `vkCreateInstance` entry point as a generic
+    // PFN_vkVoidFunction (`RawFn`), which shares the `extern "system"` ABI with `CreateInstance`.
     let result = unsafe { transmute::<RawFn, CreateInstance>(next_create)(info, alloc, out) };
     if result == SUCCESS {
         let instance = unsafe { *out };
@@ -191,6 +205,9 @@ unsafe extern "system" fn create_device(physical: Handle, info: *const c_void, a
     };
     let layer = link.layer_info as *mut DeviceLink;
     let (next_gipa, next_gdpa) = unsafe { ((*layer).next_get_instance_proc_addr, (*layer).next_get_device_proc_addr) };
+    // Save our downstream link pointer: `timing::patch_device` shares this
+    // `VkLayerDeviceCreateInfo` node, so if a patched create attempt fails after
+    // downstream layers advance `layer_info`, we must restore it for the fallback.
     let next_layer_info = unsafe { (*layer).next } as *mut c_void;
     link.layer_info = next_layer_info;
 
@@ -275,7 +292,13 @@ unsafe extern "system" fn anti_lag_update(device: Handle, data: *const AntiLagDa
 }
 
 /// Our own entry point for a Vulkan function, if this layer intercepts it.
+///
+/// # Safety
+/// The caller must cast the returned `PFN_vkVoidFunction` back to the exact
+/// Vulkan signature matching `name`.
 unsafe fn intercept(name: &[u8]) -> VoidFn {
+    // SAFETY: Vulkan specifies PFN_vkVoidFunction as the type-erased carrier for
+    // all `extern "system"` Vulkan entry points returned by Get{Instance,Device}ProcAddr.
     let f: RawFn = unsafe {
         match name {
             b"vkGetInstanceProcAddr" => transmute::<GetInstanceProcAddr, RawFn>(get_instance_proc_addr),

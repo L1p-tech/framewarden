@@ -214,12 +214,18 @@ fn wait_until(deadline: Option<Instant>) {
 
 /// Runs one present of the game: waits before or after it as configured, and
 /// logs the frame for the app's live graph.
+///
+/// Lock discipline: `LIMITER` is only held briefly to refresh config and compute
+/// the next deadline; sleeping/spinning in `wait_until` and invoking the game's
+/// `present()` callback both run unlocked so other threads (e.g. Anti-Lag or a
+/// second swapchain) never stall on us.
 pub fn present<R>(present: impl FnOnce() -> R) -> R {
     let (early, own_limit, early_deadline) = {
         let mut limiter = lock(&LIMITER);
         limiter.refresh();
         let own_limit = !limiter.driver_limits();
         let early = limiter.early;
+        // Early mode waits before presenting so frames enter the compositor at steady intervals.
         let deadline = if early && own_limit { limiter.next_deadline(Instant::now()) } else { None };
         (early, own_limit, deadline)
     };
@@ -231,6 +237,7 @@ pub fn present<R>(present: impl FnOnce() -> R) -> R {
         recorder.frame();
     }
     let result = present();
+    // Late mode waits after presenting so the current frame reaches the display as early as possible.
     if !early && own_limit {
         let deadline = lock(&LIMITER).next_deadline(Instant::now());
         wait_until(deadline);

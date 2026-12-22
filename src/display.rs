@@ -15,8 +15,10 @@ impl Display {
         self.refresh.round() as u32
     }
 
-    /// Common VRR cap so the game never hits the refresh ceiling
-    /// (refresh − refresh²/3600, e.g. 180 Hz → 171).
+    /// Common VRR cap (NVIDIA Reflex / Blur Busters formula: `refresh − refresh²/3600`,
+    /// e.g. 60 Hz → 59, 144 Hz → 138, 180 Hz → 171). The quadratic term reserves a
+    /// roughly constant fraction of a millisecond of headroom across refresh rates
+    /// so frame-time jitter stays inside the VRR window instead of hitting V-Sync.
     pub fn vrr_cap(&self) -> u32 {
         let r = self.refresh;
         (r - r * r / 3600.0).floor().max(1.0) as u32
