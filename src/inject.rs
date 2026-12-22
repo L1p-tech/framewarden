@@ -183,7 +183,9 @@ pub fn inject(pid: u32) -> Result<(), String> {
             if WriteProcessMemory(process.0, remote, path.as_ptr() as *const c_void, bytes, std::ptr::null_mut()) == 0 {
                 return Err("Could not write to the game's memory.".to_owned());
             }
-            let start: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(load_library);
+            type FarProc = unsafe extern "system" fn() -> isize;
+            type ThreadStart = unsafe extern "system" fn(*mut c_void) -> u32;
+            let start = std::mem::transmute::<FarProc, ThreadStart>(load_library);
             let thread = CreateRemoteThread(process.0, std::ptr::null(), 0, Some(start), remote, 0, std::ptr::null_mut());
             if thread.is_null() {
                 return Err("Could not start Framewarden in the game.".to_owned());

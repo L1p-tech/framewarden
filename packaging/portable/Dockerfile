@@ -3,5 +3,5 @@
 FROM registry.gitlab.steamos.cloud/steamrt/sniper/sdk:latest
 ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:$PATH
 RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal \
-        --default-toolchain 1.100.0 --target i686-unknown-linux-gnu \
+        --default-toolchain 1.100.0 --target i686-unknown-linux-gnu -c clippy \
     && chmod -R a+rX /opt/rustup /opt/cargo

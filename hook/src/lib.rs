@@ -226,7 +226,8 @@ unsafe fn hook_d3d11(hwnd: HWND) -> Option<IUnknown> {
         log("no Direct3D 11 probe: D3D11CreateDeviceAndSwapChain not found");
         return None;
     };
-    let create = unsafe { std::mem::transmute::<_, D3D11CreateDeviceAndSwapChain>(create) };
+    type FarProc = unsafe extern "system" fn() -> isize;
+    let create = unsafe { std::mem::transmute::<FarProc, D3D11CreateDeviceAndSwapChain>(create) };
     let mut raw: Unknown = std::ptr::null_mut();
     let created = unsafe {
         create(
@@ -260,7 +261,8 @@ unsafe fn hook_d3d12(hwnd: HWND) -> Option<IUnknown> {
             log("no Direct3D 12 probe: D3D12CreateDevice not found");
             return None;
         };
-        let create = std::mem::transmute::<_, D3D12CreateDevice>(create);
+        type FarProc = unsafe extern "system" fn() -> isize;
+        let create = std::mem::transmute::<FarProc, D3D12CreateDevice>(create);
         let mut raw: Unknown = std::ptr::null_mut();
         let created = create(std::ptr::null_mut(), D3D_FEATURE_LEVEL_11_0, &ID3D12Device::IID, &mut raw);
         if created.is_err() || raw.is_null() {
