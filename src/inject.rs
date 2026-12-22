@@ -105,7 +105,7 @@ fn uptime(pid: u32) -> Option<std::time::Duration> {
     let created = started(pid)?;
     let mut now = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
     unsafe { GetSystemTimeAsFileTime(&mut now) };
-    Some(std::time::Duration::from_nanos(ticks(now).saturating_sub(created) * 100))
+    Some(std::time::Duration::from_nanos(ticks(now).saturating_sub(created).saturating_mul(100)))
 }
 
 fn is_32bit(pid: u32) -> bool {
@@ -163,6 +163,11 @@ pub fn inject(pid: u32) -> Result<(), String> {
     let bytes = path.len() * 2;
     let access = PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ;
     let process = open(pid, access).ok_or("Could not open the game. Is it running as administrator?")?;
+    // SAFETY: Classic 64-bit remote-thread injection. `foreground_game()` already
+    // filtered out 32-bit (WoW64) targets, and Windows maps `kernel32.dll` at the
+    // same virtual address across all 64-bit processes in a session, so our local
+    // `LoadLibraryW` address is directly callable as a thread start routine there
+    // (matching LPTHREAD_START_ROUTINE's single pointer parameter on x64).
     unsafe {
         let kernel32: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
         let load_library = GetProcAddress(GetModuleHandleW(kernel32.as_ptr()), c"LoadLibraryW".as_ptr().cast())
@@ -171,13 +176,16 @@ pub fn inject(pid: u32) -> Result<(), String> {
         if remote.is_null() {
             return Err("Could not reserve memory in the game.".to_owned());
         }
-        // After a timeout the game may still read the path, so its memory stays.
+        // After a timeout the remote thread may still be reading `remote`, so we
+        // intentionally keep that allocation to avoid a use-after-free in the game.
         let mut timed_out = false;
         let result = (|| {
             if WriteProcessMemory(process.0, remote, path.as_ptr() as *const c_void, bytes, std::ptr::null_mut()) == 0 {
                 return Err("Could not write to the game's memory.".to_owned());
             }
-            let start: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(load_library);
+            type FarProc = unsafe extern "system" fn() -> isize;
+            type ThreadStart = unsafe extern "system" fn(*mut c_void) -> u32;
+            let start = std::mem::transmute::<FarProc, ThreadStart>(load_library);
             let thread = CreateRemoteThread(process.0, std::ptr::null(), 0, Some(start), remote, 0, std::ptr::null_mut());
             if thread.is_null() {
                 return Err("Could not start Framewarden in the game.".to_owned());
@@ -187,8 +195,9 @@ pub fn inject(pid: u32) -> Result<(), String> {
                 timed_out = true;
                 return Err("The game took too long to load Framewarden.".to_owned());
             }
-            // The exit code holds only the lower half of the DLL's address,
-            // which can be 0; the module list tells for sure.
+            // GetExitCodeThread only returns a 32-bit DWORD (the low half of the
+            // 64-bit HMODULE returned by LoadLibraryW), which can legitimately be 0
+            // for a 4 GiB-aligned load address; fall back to the module snapshot.
             let mut code = 0;
             GetExitCodeThread(thread.0, &mut code);
             let loaded = code != 0 || modules(pid).is_some_and(|(m, _)| m.iter().any(|m| m == HOOK_DLL));

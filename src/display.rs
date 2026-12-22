@@ -15,8 +15,10 @@ impl Display {
         self.refresh.round() as u32
     }
 
-    /// Common VRR cap so the game never hits the refresh ceiling
-    /// (refresh − refresh²/3600, e.g. 180 Hz → 171).
+    /// Common VRR cap (NVIDIA Reflex / Blur Busters formula: `refresh − refresh²/3600`,
+    /// e.g. 60 Hz → 59, 144 Hz → 138, 180 Hz → 171). The quadratic term reserves a
+    /// roughly constant fraction of a millisecond of headroom across refresh rates
+    /// so frame-time jitter stays inside the VRR window instead of hitting V-Sync.
     pub fn vrr_cap(&self) -> u32 {
         let r = self.refresh;
         (r - r * r / 3600.0).floor().max(1.0) as u32
@@ -56,7 +58,8 @@ fn parse(json: &str) -> Option<Display> {
         .as_array()?
         .iter()
         .find(|m| m.get("id") == Some(mode_id))?["refreshRate"]
-        .as_f64()?;
+        .as_f64()
+        .filter(|r| r.is_finite() && *r > 0.0)?;
     // kscreen vrrPolicy: 0 = never, 1 = always, 2 = automatic
     let vrr = main.get("vrrPolicy").and_then(|p| p.as_u64()).map(|p| p != 0);
     Some(Display { name: main["name"].as_str().unwrap_or("Display").to_owned(), refresh, vrr })
@@ -86,5 +89,11 @@ mod tests {
             {"name":"DP-1","enabled":true,"priority":1,"currentModeId":"b","modes":[{"id":"b","refreshRate":144.0}]}
         ]}"#;
         assert_eq!(parse(json).unwrap().name, "DP-1");
+    }
+
+    #[test]
+    fn rejects_invalid_refresh_rate() {
+        let json = r#"{"outputs":[{"name":"DP-1","enabled":true,"priority":1,"currentModeId":"a","modes":[{"id":"a","refreshRate":0.0}]}]}"#;
+        assert_eq!(parse(json), None);
     }
 }

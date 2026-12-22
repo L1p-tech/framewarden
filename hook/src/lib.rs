@@ -61,7 +61,8 @@ type D3D11CreateDeviceAndSwapChain = unsafe extern "system" fn(
 ) -> HRESULT;
 type D3D12CreateDevice = unsafe extern "system" fn(Unknown, D3D_FEATURE_LEVEL, *const GUID, *mut Unknown) -> HRESULT;
 
-/// Vtable slots, counted from IUnknown.
+/// COM vtable slot indices (IUnknown: 0..=2, IDXGIObject: 3..=6,
+/// IDXGIDeviceSubObject: 7, IDXGISwapChain::Present: 8, IDXGISwapChain1::Present1: 22).
 const SWAP_CHAIN_PRESENT: usize = 8;
 const SWAP_CHAIN1_PRESENT1: usize = 22;
 
@@ -225,7 +226,8 @@ unsafe fn hook_d3d11(hwnd: HWND) -> Option<IUnknown> {
         log("no Direct3D 11 probe: D3D11CreateDeviceAndSwapChain not found");
         return None;
     };
-    let create = unsafe { std::mem::transmute::<_, D3D11CreateDeviceAndSwapChain>(create) };
+    type FarProc = unsafe extern "system" fn() -> isize;
+    let create = unsafe { std::mem::transmute::<FarProc, D3D11CreateDeviceAndSwapChain>(create) };
     let mut raw: Unknown = std::ptr::null_mut();
     let created = unsafe {
         create(
@@ -259,7 +261,8 @@ unsafe fn hook_d3d12(hwnd: HWND) -> Option<IUnknown> {
             log("no Direct3D 12 probe: D3D12CreateDevice not found");
             return None;
         };
-        let create = std::mem::transmute::<_, D3D12CreateDevice>(create);
+        type FarProc = unsafe extern "system" fn() -> isize;
+        let create = std::mem::transmute::<FarProc, D3D12CreateDevice>(create);
         let mut raw: Unknown = std::ptr::null_mut();
         let created = create(std::ptr::null_mut(), D3D_FEATURE_LEVEL_11_0, &ID3D12Device::IID, &mut raw);
         if created.is_err() || raw.is_null() {
@@ -305,7 +308,14 @@ unsafe fn hook_swap_chain(swap_chain: &IDXGISwapChain) {
 }
 
 /// Points a vtable slot at our hook and remembers the original.
+///
+/// # Safety
+/// `object` must be a live COM interface pointer whose vtable has at least
+/// `slot + 1` entries, and `hook` must match the exact `extern "system"`
+/// signature of that vtable method. `pin()` must have succeeded beforehand so
+/// `hook` stays mapped for the lifetime of the process.
 unsafe fn patch(object: Unknown, slot: usize, hook: usize) {
+    // SAFETY: Every COM object starts with a pointer to its vtable array.
     let vtable = unsafe { *(object as *const *mut usize) };
     let entry = unsafe { vtable.add(slot) };
     let mut originals = lock(&ORIGINALS);
@@ -313,6 +323,8 @@ unsafe fn patch(object: Unknown, slot: usize, hook: usize) {
     if current == hook || originals.contains_key(&(vtable as usize, slot)) {
         return;
     }
+    // Store the original before publishing the hook so a concurrent render
+    // thread entering `present`/`present1` immediately finds it in `ORIGINALS`.
     originals.insert((vtable as usize, slot), current);
     let mut old = PAGE_PROTECTION_FLAGS::default();
     unsafe {
@@ -320,13 +332,16 @@ unsafe fn patch(object: Unknown, slot: usize, hook: usize) {
             originals.remove(&(vtable as usize, slot));
             return;
         }
-        // The game's render thread may read this entry right now.
+        // Atomic Release store because the game's render thread may read this vtable slot concurrently.
         AtomicUsize::from_ptr(entry).store(hook, Ordering::Release);
         let _ = VirtualProtect(entry as *const c_void, size_of::<usize>(), old, &mut old);
     }
 }
 
 /// The original function behind a hooked slot of this object.
+///
+/// # Safety
+/// `object` must be a valid, non-null COM object pointer.
 unsafe fn original(object: Unknown, slot: usize) -> Option<usize> {
     let vtable = unsafe { *(object as *const usize) };
     lock(&ORIGINALS).get(&(vtable, slot)).copied()
@@ -347,10 +362,12 @@ fn paced(flags: u32, present: impl FnOnce() -> HRESULT) -> HRESULT {
 
 unsafe extern "system" fn present(this: Unknown, sync_interval: u32, flags: u32) -> HRESULT {
     let Some(f) = (unsafe { original(this, SWAP_CHAIN_PRESENT) }) else { return E_FAIL };
+    // SAFETY: `f` was read from `IDXGISwapChain` vtable slot `SWAP_CHAIN_PRESENT` before patching.
     paced(flags, || unsafe { std::mem::transmute::<usize, Present>(f)(this, sync_interval, flags) })
 }
 
 unsafe extern "system" fn present1(this: Unknown, sync_interval: u32, flags: u32, params: *const c_void) -> HRESULT {
     let Some(f) = (unsafe { original(this, SWAP_CHAIN1_PRESENT1) }) else { return E_FAIL };
+    // SAFETY: `f` was read from `IDXGISwapChain1` vtable slot `SWAP_CHAIN1_PRESENT1` before patching.
     paced(flags, || unsafe { std::mem::transmute::<usize, Present1>(f)(this, sync_interval, flags, params) })
 }

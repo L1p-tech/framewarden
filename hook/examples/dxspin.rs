@@ -119,16 +119,28 @@ fn main() -> windows::core::Result<()> {
         std::process::exit(1);
     };
     let _ = std::fs::remove_file(&log);
+    let header = match data.get(..4) {
+        Some(b"FWL3") => 32usize,
+        Some(b"FWL2") => 24usize,
+        _ => {
+            println!("unexpected Framewarden log header");
+            std::process::exit(1);
+        }
+    };
     let slots = u32::from_le_bytes(data[4..8].try_into().unwrap()) as u64;
     let count = u64::from_le_bytes(data[8..16].try_into().unwrap());
     let n = count.min(slots);
     let ms: Vec<f64> = (count - n..count)
         .map(|i| {
-            let at = 24 + (i % slots) as usize * 4;
+            let at = header + (i % slots) as usize * 4;
             u32::from_le_bytes(data[at..at + 4].try_into().unwrap()) as f64 / 1e6
         })
         .skip(30)
         .collect();
+    if ms.is_empty() {
+        println!("logged fewer than 31 frames ({n} total)");
+        return Ok(());
+    }
     let avg = ms.iter().sum::<f64>() / ms.len() as f64;
     let jitter = (ms.iter().map(|m| (m - avg).powi(2)).sum::<f64>() / ms.len() as f64).sqrt();
     let max = ms.iter().cloned().fold(0.0, f64::max);

@@ -26,7 +26,12 @@ install -Dm755 "$here/lib32/libframewarden_layer.so" "$app/lib32/libframewarden_
 install -Dm644 "$here/framewarden.svg" "$data/icons/hicolor/scalable/apps/framewarden.svg"
 install -Dm644 "$here/framewarden.png" "$data/icons/hicolor/256x256/apps/framewarden.png"
 mkdir -p "$data/applications" "$bin"
-sed "s#^Exec=framewarden#Exec=$app/framewarden#" "$here/framewarden.desktop" > "$data/applications/framewarden.desktop"
+exec_bin="$app/framewarden"
+case "$exec_bin" in
+    *" "*) exec_bin="\"$exec_bin\"" ;;
+esac
+EXEC_BIN="$exec_bin" awk 'index($0, "Exec=framewarden") == 1 { $0 = "Exec=" ENVIRON["EXEC_BIN"] substr($0, 17) } { print }' \
+    "$here/framewarden.desktop" > "$data/applications/framewarden.desktop"
 ln -sf "$app/framewarden" "$bin/framewarden"
 "$app/framewarden" --install
 

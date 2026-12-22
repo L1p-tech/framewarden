@@ -24,6 +24,11 @@ jobs:
           docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/src" -w /src
           -e CARGO_HOME=/src/target-portable/cargo-home -e CARGO_TARGET_DIR=/src/target-portable
           framewarden-build cargo test --locked --release --workspace
+      - name: Clippy
+        run: >
+          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/src" -w /src
+          -e CARGO_HOME=/src/target-portable/cargo-home -e CARGO_TARGET_DIR=/src/target-portable
+          framewarden-build cargo clippy --locked --release --workspace --all-targets -- -D warnings
       - name: Check that the binaries need at most glibc 2.30
         run: |
           for f in dist/framewarden-*-x86_64/framewarden dist/framewarden-*-x86_64/libframewarden_layer.so dist/framewarden-*-x86_64/lib32/libframewarden_layer.so; do
@@ -46,11 +51,14 @@ jobs:
         run: |
           rustup update stable --no-self-update
           rustup default stable
+          rustup component add clippy
       - uses: Swatinem/rust-cache@v2
       - name: Build
         run: cargo build --locked --release --workspace
       - name: Test
         run: cargo test --locked --release --workspace
+      - name: Clippy
+        run: cargo clippy --locked --release --workspace --all-targets -- -D warnings
       - name: Build the installer and the zip
         shell: pwsh
         run: |

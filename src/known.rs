@@ -7,7 +7,7 @@ use std::path::Path;
 
 /// Parts of module and folder names that point to anti-cheat.
 const ANTI_CHEAT: &[&str] = &[
-    "easyanticheat", "battleye", "beclient", "eaanticheat", "vgk", "vanguard", "xigncode", "gameguard", "npgg",
+    "easyanticheat", "battleye", "beclient", "eaanticheat", "vanguard", "vgk.sys", "xigncode", "gameguard", "npgg",
     "anticheatexpert", "mhyprot", "faceit", "denuvo anti-cheat",
 ];
 
@@ -38,12 +38,28 @@ pub fn not_a_game(exe_name: &str, modules: &[String]) -> bool {
         || modules.iter().any(|m| BROWSER_ENGINES.contains(&m.as_str()))
 }
 
+fn anti_cheat_name(name: &str) -> Option<String> {
+    let lower = name.to_lowercase();
+    if lower == "vgk" {
+        return Some("vgk".to_owned());
+    }
+    ANTI_CHEAT.iter().find(|ac| lower.contains(*ac)).map(|ac| (*ac).to_owned())
+}
+
+/// Checks a single directory (such as a known game install root) for anti-cheat files or folders.
+#[cfg_attr(windows, allow(dead_code))]
+pub fn anti_cheat_in_dir(dir: &Path) -> Option<String> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .find_map(|e| anti_cheat_name(&e.file_name().to_string_lossy()))
+}
+
 /// Anti-cheat among the loaded modules or in the game's folder. Kernel
 /// drivers and modules loaded later are not visible in the module list, but
 /// their files usually sit next to the game.
 pub fn anti_cheat(modules: &[String], exe: &Path) -> Option<String> {
-    let hit = |name: &str| ANTI_CHEAT.iter().find(|ac| name.to_lowercase().contains(*ac)).map(|ac| ac.to_string());
-    if let Some(ac) = modules.iter().find_map(|m| hit(m)) {
+    if let Some(ac) = modules.iter().find_map(|m| anti_cheat_name(m)) {
         return Some(ac);
     }
     // Unreal games keep the executable in <Game>/Binaries/Win64, anti-cheat
@@ -54,7 +70,7 @@ pub fn anti_cheat(modules: &[String], exe: &Path) -> Option<String> {
         .skip(1)
         .take(4)
         .take_while(|dir| dir.file_name().is_some_and(|n| !LIBRARIES.contains(&n.to_string_lossy().to_lowercase().as_str())))
-        .find_map(|dir| std::fs::read_dir(dir).ok()?.flatten().find_map(|e| hit(&e.file_name().to_string_lossy())))
+        .find_map(anti_cheat_in_dir)
 }
 
 #[cfg(test)]
@@ -64,11 +80,15 @@ mod tests {
     #[test]
     fn spots_anti_cheat_by_module_and_folder() {
         assert_eq!(anti_cheat(&["easyanticheat_eos.dll".to_owned()], Path::new("C:\\x\\game.exe")).as_deref(), Some("easyanticheat"));
+        assert_eq!(anti_cheat(&["vgk.sys".to_owned()], Path::new("C:\\x\\game.exe")).as_deref(), Some("vgk.sys"));
+        assert_eq!(anti_cheat(&["my_vgk_audio.dll".to_owned()], Path::new("C:\\x\\game.exe")), None);
         let dir = std::env::temp_dir().join(format!("framewarden-ac-test-{}", std::process::id()));
         let bin = dir.join("Game").join("Binaries").join("Win64");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::create_dir_all(dir.join("EasyAntiCheat")).unwrap();
         assert_eq!(anti_cheat(&[], &bin.join("Game-Win64-Shipping.exe")).as_deref(), Some("easyanticheat"));
+        assert_eq!(anti_cheat_in_dir(&dir).as_deref(), Some("easyanticheat"));
+        assert_eq!(anti_cheat_in_dir(&bin), None);
         std::fs::remove_dir_all(dir.join("EasyAntiCheat")).unwrap();
         assert_eq!(anti_cheat(&["d3d11.dll".to_owned()], &bin.join("Game-Win64-Shipping.exe")), None);
         std::fs::remove_dir_all(dir).unwrap();

@@ -57,6 +57,10 @@ pub fn start() -> Arc<Shared> {
     shared
 }
 
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn run(shared: &Shared) {
     let paths = Paths::new();
     let overlay = unsafe { create_overlay() };
@@ -66,7 +70,7 @@ fn run(shared: &Shared) {
         .map(|(_, _, _, keys)| *keys)
         .collect();
     if !taken.is_empty() {
-        *shared.error.lock().unwrap() = Some(format!("Another program already uses {}.", taken.join(", ")));
+        *lock(&shared.error) = Some(format!("Another program already uses {}.", taken.join(", ")));
     }
     let mut settings = config::load(&paths.config_file);
     let mut handled = Handled::default();
@@ -131,7 +135,7 @@ impl Handled {
             && !self.processes.contains_key(&pid)
         {
             self.noticed = None;
-            *shared.notice.lock().unwrap() = None;
+            *lock(&shared.notice) = None;
         }
     }
 }
@@ -141,14 +145,14 @@ fn hook_foreground_game(shared: &Shared, handled: &mut Handled) {
     match inject::foreground_game() {
         Some(inject::Found::Game { pid, name }) if handled.insert(pid) => {
             handled.noticed = None;
-            *shared.notice.lock().unwrap() = None;
+            *lock(&shared.notice) = None;
             if let Err(e) = inject::inject(pid) {
-                *shared.error.lock().unwrap() = Some(format!("{name}: {e}"));
+                *lock(&shared.error) = Some(format!("{name}: {e}"));
             }
         }
         Some(inject::Found::Skipped { pid, name, reason }) if handled.insert(pid) => {
             handled.noticed = Some(pid);
-            *shared.notice.lock().unwrap() = Some(format!("{name}: {reason}"));
+            *lock(&shared.notice) = Some(format!("{name}: {reason}"));
         }
         _ => {}
     }
@@ -222,8 +226,9 @@ unsafe fn update_overlay(hwnd: HWND, mode: u8, target_ms: Option<f64>) {
     };
     let recent = live::last_ms(&frames, AVERAGE_MS);
     let frame_ms = recent.iter().sum::<f64>() / recent.len().max(1) as f64;
+    let fps = if frame_ms > 0.0 { 1000.0 / frame_ms } else { 0.0 };
     let graph = live::last_ms(&frames, GRAPH_MS).to_vec();
-    *READING.lock().unwrap() = Some(Reading { fps: 1000.0 / frame_ms, frame_ms, graph, target_ms });
+    *lock(&READING) = Some(Reading { fps, frame_ms, graph, target_ms });
     let (width, height) = if mode == 2 { (200, 74) } else { (160, 30) };
     unsafe {
         SetWindowPos(hwnd, HWND_TOPMOST, rect.left + 8, rect.top + 8, width, height, SWP_NOACTIVATE);
@@ -244,7 +249,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         let background = CreateSolidBrush(rgb(20, 20, 20));
         FillRect(dc, &rect, background);
         DeleteObject(background);
-        if let Some(r) = READING.lock().unwrap().as_ref() {
+        if let Some(r) = lock(&READING).as_ref() {
             let font = CreateFontW(18, 0, 0, 0, FW_BOLD as i32, 0, 0, 0, 0, 0, 0, CLEARTYPE_QUALITY as u32, 0, wide("Consolas").as_ptr());
             let old_font = SelectObject(dc, font);
             SetBkMode(dc, TRANSPARENT as i32);

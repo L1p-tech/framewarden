@@ -214,30 +214,49 @@ pub fn load(path: &Path) -> Settings {
     let Ok(text) = fs::read_to_string(path) else {
         return s;
     };
+    let mut saw_framewarden = false;
+    let mut saw_autostart = false;
     for line in text.lines() {
-        let line = line.trim().trim_start_matches("# ");
+        let line = line.trim();
+        let line = line.strip_prefix("# ").unwrap_or(line);
         let (key, val) = line.split_once('=').unwrap_or((line, ""));
         match key.trim() {
-            "framewarden_enabled" => s.enabled = val.trim() == "1",
-            "framewarden_fps" => s.fps = val.trim().parse().map_or(s.fps, clamp_fps),
+            "framewarden_enabled" => {
+                saw_framewarden = true;
+                s.enabled = val.trim() == "1";
+            }
+            "framewarden_fps" => {
+                saw_framewarden = true;
+                s.fps = val.trim().parse().map_or(s.fps, clamp_fps);
+            }
             "framewarden_overlay" => {
+                saw_framewarden = true;
                 s.overlay = match val.trim() {
                     "compact" => Overlay::Compact,
                     "graph" => Overlay::Graph,
                     _ => Overlay::Off,
                 }
             }
-            "framewarden_short_queue" => s.short_queue = val.trim() == "1",
-            "framewarden_steam" => s.auto_steam = val.trim() == "1",
+            "framewarden_short_queue" => {
+                saw_framewarden = true;
+                s.short_queue = val.trim() == "1";
+            }
+            "framewarden_steam" => {
+                saw_framewarden = true;
+                s.auto_steam = val.trim() == "1";
+            }
             "fps_limit_method" => {
                 s.method = if val.trim() == "early" { LimitMethod::Early } else { LimitMethod::Late }
             }
             "log_duration" => s.measure_secs = val.trim().parse().unwrap_or(s.measure_secs),
-            "autostart_log" => s.autostart_secs = val.trim().parse().unwrap_or(s.autostart_secs),
+            "autostart_log" => {
+                saw_autostart = true;
+                s.autostart_secs = val.trim().parse().unwrap_or(s.autostart_secs);
+            }
             _ => {}
         }
     }
-    if !text.contains("autostart_log=") {
+    if saw_framewarden && !saw_autostart {
         s.autostart_secs = 0;
     }
     s
@@ -269,7 +288,8 @@ pub fn load_games(path: &Path) -> BTreeMap<String, u32> {
     text.lines()
         .filter_map(|l| {
             let (game, fps) = l.rsplit_once('=')?;
-            Some((game.trim().to_owned(), clamp_fps(fps.trim().parse().ok()?)))
+            let game = game.trim();
+            (!game.is_empty()).then(|| Some((game.to_owned(), clamp_fps(fps.trim().parse().ok()?)))).flatten()
         })
         .collect()
 }
@@ -321,6 +341,12 @@ mod tests {
         let games = BTreeMap::from([("witcher3.exe".to_owned(), 90), ("Cyberpunk2077.exe".to_owned(), 60)]);
         save_games(&games, &paths.games_file).unwrap();
         assert_eq!(load_games(&paths.games_file), games);
+
+        // Empty config keeps defaults (including autostart_secs), and empty game names are ignored.
+        fs::write(&paths.config_file, "").unwrap();
+        assert_eq!(load(&paths.config_file), Settings::default());
+        fs::write(&paths.games_file, "=60\nwitcher3.exe=90\n").unwrap();
+        assert_eq!(load_games(&paths.games_file), BTreeMap::from([("witcher3.exe".to_owned(), 90)]));
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -29,7 +29,8 @@ mod timing;
 
 type Handle = *mut c_void;
 type VkResult = i32;
-type VoidFn = Option<unsafe extern "system" fn()>;
+type RawFn = unsafe extern "system" fn();
+type VoidFn = Option<RawFn>;
 type GetInstanceProcAddr = unsafe extern "system" fn(Handle, *const c_char) -> VoidFn;
 type GetDeviceProcAddr = unsafe extern "system" fn(Handle, *const c_char) -> VoidFn;
 type CreateInstance = unsafe extern "system" fn(*const c_void, *const c_void, *mut Handle) -> VkResult;
@@ -39,13 +40,14 @@ type DestroyDevice = unsafe extern "system" fn(Handle, *const c_void);
 type QueuePresent = unsafe extern "system" fn(Handle, *const c_void) -> VkResult;
 type AntiLagUpdate = unsafe extern "system" fn(Handle, *const AntiLagData);
 
-const SUCCESS: VkResult = 0;
-const ERROR_INITIALIZATION_FAILED: VkResult = -3;
-const STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO: i32 = 47;
-const STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO: i32 = 48;
-const LAYER_LINK_INFO: i32 = 0;
-const LAYER_NEGOTIATE_INTERFACE_STRUCT: i32 = 1;
-const ANTI_LAG_MODE_ON: i32 = 1;
+// Vulkan loader and extension constants (vulkan_core.h / vk_layer.h).
+const SUCCESS: VkResult = 0; // VK_SUCCESS
+const ERROR_INITIALIZATION_FAILED: VkResult = -3; // VK_ERROR_INITIALIZATION_FAILED
+const STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO: i32 = 47; // VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO
+const STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO: i32 = 48; // VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO
+const LAYER_LINK_INFO: i32 = 0; // VK_LAYER_LINK_INFO
+const LAYER_NEGOTIATE_INTERFACE_STRUCT: i32 = 1; // LAYER_NEGOTIATE_INTERFACE_STRUCT
+const ANTI_LAG_MODE_ON: i32 = 1; // VK_ANTI_LAG_MODE_ON_AMD
 
 #[repr(C)]
 struct ChainHeader {
@@ -121,12 +123,21 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Reads the loader's dispatch-table pointer stored in the first machine word
+/// of every Vulkan dispatchable handle (VkInstance, VkPhysicalDevice, VkDevice, VkQueue).
+///
+/// # Safety
+/// `handle` must be a non-null, live Vulkan dispatchable handle.
 unsafe fn dispatch_key(handle: Handle) -> usize {
     unsafe { *(handle as *const usize) }
 }
 
 /// Finds the loader's link info in a create info's pNext chain.
 /// Only links that lead somewhere count.
+///
+/// # Safety
+/// `create_info`, if non-null, must point to a valid Vulkan struct whose `pNext`
+/// chain consists of properly aligned, readable `VkBaseOutStructure`-compatible nodes.
 unsafe fn link_info(create_info: *const c_void, s_type: i32) -> Option<&'static mut LayerCreateInfo> {
     if create_info.is_null() {
         return None;
@@ -145,9 +156,14 @@ unsafe fn link_info(create_info: *const c_void, s_type: i32) -> Option<&'static 
 }
 
 unsafe extern "system" fn create_instance(info: *const c_void, alloc: *const c_void, out: *mut Handle) -> VkResult {
+    if out.is_null() {
+        return ERROR_INITIALIZATION_FAILED;
+    }
     let Some(link) = (unsafe { link_info(info, STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO) }) else {
         return ERROR_INITIALIZATION_FAILED;
     };
+    // Per the Vulkan loader-layer protocol, consume our link node by advancing
+    // `layer_info` to `next` before delegating down the chain.
     let layer = link.layer_info as *mut InstanceLink;
     let next_gipa = unsafe { (*layer).next_get_instance_proc_addr };
     link.layer_info = unsafe { (*layer).next } as *mut c_void;
@@ -155,11 +171,13 @@ unsafe extern "system" fn create_instance(info: *const c_void, alloc: *const c_v
     let Some(next_create) = (unsafe { next_gipa(null_mut(), c"vkCreateInstance".as_ptr()) }) else {
         return ERROR_INITIALIZATION_FAILED;
     };
-    let result = unsafe { transmute::<_, CreateInstance>(next_create)(info, alloc, out) };
+    // SAFETY: `next_gipa` returned the `vkCreateInstance` entry point as a generic
+    // PFN_vkVoidFunction (`RawFn`), which shares the `extern "system"` ABI with `CreateInstance`.
+    let result = unsafe { transmute::<RawFn, CreateInstance>(next_create)(info, alloc, out) };
     if result == SUCCESS {
         let instance = unsafe { *out };
         let destroy = unsafe { next_gipa(instance, c"vkDestroyInstance".as_ptr()) }
-            .map(|f| unsafe { transmute::<_, DestroyInstance>(f) });
+            .map(|f| unsafe { transmute::<RawFn, DestroyInstance>(f) });
         lock(&INSTANCES).insert(
             unsafe { dispatch_key(instance) },
             InstanceData { handle: instance as usize, next_gipa, destroy },
@@ -179,19 +197,27 @@ unsafe extern "system" fn destroy_instance(instance: Handle, alloc: *const c_voi
 }
 
 unsafe extern "system" fn create_device(physical: Handle, info: *const c_void, alloc: *const c_void, out: *mut Handle) -> VkResult {
+    if physical.is_null() || out.is_null() {
+        return ERROR_INITIALIZATION_FAILED;
+    }
     let Some(link) = (unsafe { link_info(info, STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO) }) else {
         return ERROR_INITIALIZATION_FAILED;
     };
     let layer = link.layer_info as *mut DeviceLink;
     let (next_gipa, next_gdpa) = unsafe { ((*layer).next_get_instance_proc_addr, (*layer).next_get_device_proc_addr) };
-    link.layer_info = unsafe { (*layer).next } as *mut c_void;
+    // Save our downstream link pointer: `timing::patch_device` shares this
+    // `VkLayerDeviceCreateInfo` node, so if a patched create attempt fails after
+    // downstream layers advance `layer_info`, we must restore it for the fallback.
+    let next_layer_info = unsafe { (*layer).next } as *mut c_void;
+    link.layer_info = next_layer_info;
 
     let instance = lock(&INSTANCES).get(&unsafe { dispatch_key(physical) }).map_or(0, |i| i.handle) as Handle;
     let Some(next_create) = (unsafe { next_gipa(instance, c"vkCreateDevice".as_ptr()) }) else {
         return ERROR_INITIALIZATION_FAILED;
     };
-    let next_create = unsafe { transmute::<_, CreateDevice>(next_create) };
-    let enumerate = unsafe { next_gipa(instance, c"vkEnumerateDeviceExtensionProperties".as_ptr()) }.map(|f| unsafe { transmute::<unsafe extern "system" fn(), timing::EnumerateDeviceExtensions>(f) });
+    let next_create = unsafe { transmute::<RawFn, CreateDevice>(next_create) };
+    let enumerate = unsafe { next_gipa(instance, c"vkEnumerateDeviceExtensionProperties".as_ptr()) }
+        .map(|f| unsafe { transmute::<RawFn, timing::EnumerateDeviceExtensions>(f) });
     let observe = unsafe { timing::game_times(info) };
     let timing = if observe { None } else { unsafe { timing::patch_device(physical, info, enumerate) } };
     let mut result = match &timing {
@@ -200,6 +226,8 @@ unsafe extern "system" fn create_device(physical: Handle, info: *const c_void, a
     };
     let timed = result == SUCCESS;
     if !timed {
+        // Restore the loader link pointer if downstream layers advanced it during the failed patched attempt.
+        link.layer_info = next_layer_info;
         result = unsafe { next_create(physical, info, alloc, out) };
     }
     if result == SUCCESS {
@@ -207,9 +235,9 @@ unsafe extern "system" fn create_device(physical: Handle, info: *const c_void, a
         if timed || observe {
             unsafe { timing::device_created(dispatch_key(device), device, next_gdpa, observe) };
         }
-        let present = unsafe { next_gdpa(device, c"vkQueuePresentKHR".as_ptr()) }.map(|f| unsafe { transmute::<_, QueuePresent>(f) });
-        let destroy = unsafe { next_gdpa(device, c"vkDestroyDevice".as_ptr()) }.map(|f| unsafe { transmute::<_, DestroyDevice>(f) });
-        let anti_lag = unsafe { next_gdpa(device, c"vkAntiLagUpdateAMD".as_ptr()) }.map(|f| unsafe { transmute::<_, AntiLagUpdate>(f) });
+        let present = unsafe { next_gdpa(device, c"vkQueuePresentKHR".as_ptr()) }.map(|f| unsafe { transmute::<RawFn, QueuePresent>(f) });
+        let destroy = unsafe { next_gdpa(device, c"vkDestroyDevice".as_ptr()) }.map(|f| unsafe { transmute::<RawFn, DestroyDevice>(f) });
+        let anti_lag = unsafe { next_gdpa(device, c"vkAntiLagUpdateAMD".as_ptr()) }.map(|f| unsafe { transmute::<RawFn, AntiLagUpdate>(f) });
         lock(&DEVICES).insert(unsafe { dispatch_key(device) }, DeviceData { next_gdpa, present, destroy, anti_lag });
     }
     result
@@ -227,6 +255,9 @@ unsafe extern "system" fn destroy_device(device: Handle, alloc: *const c_void) {
 }
 
 unsafe extern "system" fn queue_present(queue: Handle, info: *const c_void) -> VkResult {
+    if queue.is_null() {
+        return ERROR_INITIALIZATION_FAILED;
+    }
     let Some(present) = lock(&DEVICES).get(&unsafe { dispatch_key(queue) }).and_then(|d| d.present) else {
         return ERROR_INITIALIZATION_FAILED;
     };
@@ -239,6 +270,9 @@ unsafe extern "system" fn queue_present(queue: Handle, info: *const c_void) -> V
 }
 
 unsafe extern "system" fn anti_lag_update(device: Handle, data: *const AntiLagData) {
+    if device.is_null() {
+        return;
+    }
     let Some(next) = lock(&DEVICES).get(&unsafe { dispatch_key(device) }).and_then(|d| d.anti_lag) else {
         return;
     };
@@ -258,16 +292,22 @@ unsafe extern "system" fn anti_lag_update(device: Handle, data: *const AntiLagDa
 }
 
 /// Our own entry point for a Vulkan function, if this layer intercepts it.
+///
+/// # Safety
+/// The caller must cast the returned `PFN_vkVoidFunction` back to the exact
+/// Vulkan signature matching `name`.
 unsafe fn intercept(name: &[u8]) -> VoidFn {
-    let f: unsafe extern "system" fn() = unsafe {
+    // SAFETY: Vulkan specifies PFN_vkVoidFunction as the type-erased carrier for
+    // all `extern "system"` Vulkan entry points returned by Get{Instance,Device}ProcAddr.
+    let f: RawFn = unsafe {
         match name {
-            b"vkGetInstanceProcAddr" => transmute(get_instance_proc_addr as GetInstanceProcAddr),
-            b"vkGetDeviceProcAddr" => transmute(get_device_proc_addr as GetDeviceProcAddr),
-            b"vkCreateInstance" => transmute(create_instance as CreateInstance),
-            b"vkDestroyInstance" => transmute(destroy_instance as DestroyInstance),
-            b"vkCreateDevice" => transmute(create_device as CreateDevice),
-            b"vkDestroyDevice" => transmute(destroy_device as DestroyDevice),
-            b"vkQueuePresentKHR" => transmute(queue_present as QueuePresent),
+            b"vkGetInstanceProcAddr" => transmute::<GetInstanceProcAddr, RawFn>(get_instance_proc_addr),
+            b"vkGetDeviceProcAddr" => transmute::<GetDeviceProcAddr, RawFn>(get_device_proc_addr),
+            b"vkCreateInstance" => transmute::<CreateInstance, RawFn>(create_instance),
+            b"vkDestroyInstance" => transmute::<DestroyInstance, RawFn>(destroy_instance),
+            b"vkCreateDevice" => transmute::<CreateDevice, RawFn>(create_device),
+            b"vkDestroyDevice" => transmute::<DestroyDevice, RawFn>(destroy_device),
+            b"vkQueuePresentKHR" => transmute::<QueuePresent, RawFn>(queue_present),
             _ => return None,
         }
     };
@@ -304,23 +344,27 @@ unsafe extern "system" fn get_device_proc_addr(device: Handle, name: *const c_ch
     if device.is_null() {
         return None;
     }
-    let (next_gdpa, has_present) =
-        lock(&DEVICES).get(&unsafe { dispatch_key(device) }).map(|d| (d.next_gdpa, d.present.is_some()))?;
+    let key = unsafe { dispatch_key(device) };
+    let (next_gdpa, has_present) = lock(&DEVICES).get(&key).map(|d| (d.next_gdpa, d.present.is_some()))?;
     // Devices without VK_KHR_swapchain have no vkQueuePresentKHR.
     if name_bytes == b"vkQueuePresentKHR" {
         return if has_present { unsafe { intercept(name_bytes) } } else { None };
     }
-    if name_bytes == b"vkCreateSwapchainKHR" && timing::patches_swapchains(unsafe { dispatch_key(device) }) {
+    if name_bytes == b"vkCreateSwapchainKHR" && timing::patches_swapchains(key) {
         type CreateSwapchain = unsafe extern "system" fn(Handle, *const timing::SwapchainCreateInfo, *const c_void, *mut u64) -> VkResult;
-        return Some(unsafe { transmute::<CreateSwapchain, unsafe extern "system" fn()>(timing::create_swapchain) });
+        return Some(unsafe { transmute::<CreateSwapchain, RawFn>(timing::create_swapchain) });
     }
     let next = unsafe { next_gdpa(device, name) };
-    if name_bytes == b"vkGetPastPresentationTimingEXT" && next.is_some() && timing::observes(unsafe { dispatch_key(device) }) {
+    if name_bytes == b"vkDestroySwapchainKHR" && next.is_some() && timing::tracks(key) {
+        type DestroySwapchain = unsafe extern "system" fn(Handle, u64, *const c_void);
+        return Some(unsafe { transmute::<DestroySwapchain, RawFn>(timing::destroy_swapchain) });
+    }
+    if name_bytes == b"vkGetPastPresentationTimingEXT" && next.is_some() && timing::observes(key) {
         type PastTiming = unsafe extern "system" fn(Handle, *const timing::PastInfo, *mut timing::PastProperties) -> VkResult;
-        return Some(unsafe { transmute::<PastTiming, unsafe extern "system" fn()>(timing::past_timing) });
+        return Some(unsafe { transmute::<PastTiming, RawFn>(timing::past_timing) });
     }
     if name_bytes == b"vkAntiLagUpdateAMD" && next.is_some() {
-        return Some(unsafe { transmute::<AntiLagUpdate, unsafe extern "system" fn()>(anti_lag_update) });
+        return Some(unsafe { transmute::<AntiLagUpdate, RawFn>(anti_lag_update) });
     }
     next
 }

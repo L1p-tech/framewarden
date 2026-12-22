@@ -101,14 +101,19 @@ pub fn suggest_limit(frametimes: &[f64], display: Option<&crate::display::Displa
     }
     let mut sorted = frametimes.to_vec();
     sorted.sort_by(|a, b| a.total_cmp(b));
+    // 99th-percentile slowest frame time: ignores the worst 1% hitches so a few
+    // shader/loading spikes don't drag the suggested limit artificially low.
     let holds = fps(sorted[sorted.len() * 99 / 100]);
     let fixed_refresh = display.filter(|d| d.vrr == Some(false));
     if let Some(d) = fixed_refresh {
         let hz = d.hz();
-        let fps = (1..=8).map(|k| hz / k).find(|&f| f as f64 <= holds && f >= 20)?;
+        // Only exact integer divisors of the refresh rate avoid uneven 1/2-refresh judder.
+        let fps = (1..=8).filter(|k| hz % k == 0).map(|k| hz / k).find(|&f| f as f64 <= holds && f >= 20)?;
         return Some(Suggestion { fps, holds, divisor: true });
     }
-    let cap = display.map_or(u32::MAX, |d| d.vrr_cap());
+    let max_fps = *crate::config::FPS_RANGE.end();
+    let cap = display.map_or(max_fps, |d| d.vrr_cap().min(max_fps));
+    // Round down to a clean 5-FPS step so the suggested value is easy to read and adjust.
     let fps = (holds.floor() as u32).min(cap) / 5 * 5;
     (fps >= 20).then_some(Suggestion { fps, holds, divisor: false })
 }
@@ -123,9 +128,13 @@ pub fn on_refresh_grid(shown: &[f64], refresh_hz: f64, target_fps: u32) -> f64 {
     }
     let refresh = 1000.0 / refresh_hz;
     let target = 1000.0 / target_fps as f64;
+    // Skip when the target frame time itself sits within 1 ms of a refresh multiple:
+    // frames would land on the refresh grid even with VRR active.
     if (target - (target / refresh).round() * refresh).abs() < 1.0 {
         return 0.0;
     }
+    // Count frames that snapped tightly (< 0.35 ms) onto an integer refresh multiple
+    // while missing the requested target interval by more than 1 ms.
     let snapped = shown.iter().filter(|&&ms| {
         let refreshes = (ms / refresh).round();
         refreshes >= 1.0 && (ms - refreshes * refresh).abs() < 0.35 && (ms - target).abs() > 1.0
@@ -163,7 +172,7 @@ pub fn prune(dir: &Path, keep: usize) {
         .filter(|e| e.file_name().to_string_lossy().ends_with(".csv"))
         .filter_map(|e| Some((e.path(), e.metadata().ok()?.modified().ok()?)))
         .collect();
-    logs.sort_by(|a, b| b.1.cmp(&a.1));
+    logs.sort_by_key(|a| std::cmp::Reverse(a.1));
     // Each measurement produces two files (log + summary).
     for (path, _) in logs.into_iter().skip(keep * 2) {
         let _ = fs::remove_file(path);
@@ -215,9 +224,14 @@ fps,frametime,cpu_load,gpu_load,elapsed\n\
         assert_eq!((vrr.fps, vrr.divisor), (165, false));
         let fixed = suggest_limit(&steady, Some(&display(Some(false)))).unwrap();
         assert_eq!((fixed.fps, fixed.divisor), (90, true));
+        // 165 Hz is divisible by 3 (55) but not by 2 (82.5).
+        let display_165 = Display { name: "DP-1".to_owned(), refresh: 165.0, vrr: Some(false) };
+        let fixed_165 = suggest_limit(&vec![10.0; 600], Some(&display_165)).unwrap();
+        assert_eq!((fixed_165.fps, fixed_165.divisor), (55, true));
         let fast = vec![2.0; 600];
         assert_eq!(suggest_limit(&fast, Some(&display(Some(true)))).unwrap().fps, 170);
         assert_eq!(suggest_limit(&fast, None).unwrap().fps, 500);
+        assert_eq!(suggest_limit(&vec![1.0; 600], None).unwrap().fps, 500);
         let mut hitches = vec![8.0; 600];
         hitches.extend([40.0; 4]);
         assert_eq!(suggest_limit(&hitches, Some(&display(None))).unwrap().fps, 125);
